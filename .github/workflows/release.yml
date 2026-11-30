@@ -1,0 +1,285 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build and Release (win-x64)
+    runs-on: windows-latest
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - name: Configure Git line endings and .NET cache paths
+        shell: bash
+        run: |
+          git config --global core.autocrlf false
+          {
+            echo "DOTNET_CLI_HOME=${RUNNER_TEMP}/dotnet-home"
+            echo "NUGET_PACKAGES=${RUNNER_TEMP}/nuget"
+            echo "NUGET_HTTP_CACHE_PATH=${RUNNER_TEMP}/nuget-http"
+            echo "AGP_HOME=${RUNNER_TEMP}/agp-home"
+          } >> "${GITHUB_ENV}"
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify tag matches VERSION file
+        shell: bash
+        run: |
+          if [[ ! -f VERSION ]]; then
+            echo "Error: VERSION file is missing at repository root" >&2
+            exit 1
+          fi
+          TAG_NAME="${GITHUB_REF_NAME}"
+          TAG_VERSION="${TAG_NAME#v}"
+          FILE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ -z "$TAG_VERSION" || "$TAG_VERSION" != "$FILE_VERSION" ]]; then
+            echo "Error: tag version (${TAG_NAME} -> ${TAG_VERSION}) does not match VERSION file (${FILE_VERSION})" >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=${FILE_VERSION}" >> "${GITHUB_ENV}"
+          echo "==> Version check passed: ${TAG_NAME} (VERSION=${FILE_VERSION})"
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Rust stable
+        id: rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache NuGet packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/nuget
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ steps.rust.outputs.cachekey }}-
+            ${{ runner.os }}-cargo-
+
+      - name: Run check script
+        shell: bash
+        run: |
+          if [[ -e .deps ]]; then
+            echo "Error: .deps directory must not exist in the release workspace" >&2
+            exit 1
+          fi
+          bash scripts/check.sh
+
+      - name: Package Windows native release
+        shell: pwsh
+        run: |
+          ./scripts/package-windows.ps1 -Version "$env:RELEASE_VERSION"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = "dist/ffr-export-$($env:RELEASE_VERSION)-win-x64.zip"
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $names = @($zip.Entries | ForEach-Object { $_.FullName })
+          } finally {
+            $zip.Dispose()
+          }
+          foreach ($expected in @(
+            "final-fantasy-resonance-export/bin/ffr-export-gui.exe",
+            "final-fantasy-resonance-export/bin/ffr-export.exe",
+            "final-fantasy-resonance-export/bin/ffr-db.exe",
+            "final-fantasy-resonance-export/bin/known-builds.json",
+            "final-fantasy-resonance-export/README-Windows.txt",
+            "final-fantasy-resonance-export/README.md",
+            "final-fantasy-resonance-export/LICENSE",
+            "final-fantasy-resonance-export/SHA256SUMS"
+          )) {
+            if ($names -notcontains $expected) {
+              throw "Error: release archive $zipPath is missing required file: $expected"
+            }
+          }
+
+      - name: Self-test packaged single-file binaries with unwritable TEMP
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = "dist/ffr-export-$($env:RELEASE_VERSION)-win-x64.zip"
+          $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ffr-rel-selftest-" + [System.Guid]::NewGuid().ToString("N"))
+          $extractDir = Join-Path $workDir "extracted"
+          $stderrFile = Join-Path $workDir "gui-stderr.log"
+          $cliOutFile = Join-Path $workDir "cli-help-stdout.log"
+          $cliErrFile = Join-Path $workDir "cli-help-stderr.log"
+          $dbOutFile = Join-Path $workDir "db-help-stdout.log"
+          $dbErrFile = Join-Path $workDir "db-help-stderr.log"
+          $deniedTempDir = Join-Path $workDir "denied-temp"
+          $selfTestAgpHome = Join-Path $workDir "agp-home"
+
+          $previousTemp = $env:TEMP
+          $hadTemp = Test-Path Env:TEMP
+          $previousTmp = $env:TMP
+          $hadTmp = Test-Path Env:TMP
+          $previousAgp = $env:AGP_HOME
+          $hadAgp = Test-Path Env:AGP_HOME
+          $previousLang = $env:AGP_LANG
+          $hadLang = Test-Path Env:AGP_LANG
+          try {
+            New-Item -ItemType Directory -Path $extractDir, $selfTestAgpHome, $deniedTempDir -Force | Out-Null
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+
+            $packagedBinDir = Join-Path $extractDir "final-fantasy-resonance-export\bin"
+            $packagedGuiExe = Join-Path $packagedBinDir "ffr-export-gui.exe"
+            $packagedCliExe = Join-Path $packagedBinDir "ffr-export.exe"
+            $packagedDbExe = Join-Path $packagedBinDir "ffr-db.exe"
+            foreach ($bin in @($packagedGuiExe, $packagedCliExe, $packagedDbExe)) {
+              if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
+                throw "Error: extracted release archive is missing executable: $bin"
+              }
+            }
+
+            # Apply an explicit deny-write NTFS ACL to an existing temp directory via icacls.
+            & icacls $deniedTempDir /deny '*S-1-1-0:(OI)(CI)(WD,AD,WEA,WA)' | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              throw "Error: icacls failed to apply deny-write ACL on temp directory: $deniedTempDir (exit code $LASTEXITCODE)"
+            }
+            $aclBlocked = $false
+            try {
+              [System.IO.File]::WriteAllText((Join-Path $deniedTempDir "acl-probe.tmp"), "blocked")
+            } catch [System.UnauthorizedAccessException] {
+              $aclBlocked = $true
+            }
+            if (-not $aclBlocked) {
+              throw "Error: icacls deny-write ACL did not take effect; file write still succeeded in $deniedTempDir"
+            }
+
+            $env:TEMP = $deniedTempDir
+            $env:TMP = $deniedTempDir
+            $env:AGP_HOME = $selfTestAgpHome
+            Remove-Item Env:AGP_LANG -ErrorAction SilentlyContinue
+
+            $selfTest = Start-Process -FilePath $packagedGuiExe -ArgumentList @('--self-test') -Wait -PassThru -NoNewWindow -RedirectStandardError $stderrFile
+            if ($selfTest.ExitCode -ne 0) {
+              if (Test-Path -LiteralPath $stderrFile -PathType Leaf) {
+                $stderrText = Get-Content -LiteralPath $stderrFile -Raw -Encoding UTF8
+                if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
+                  [Console]::Error.WriteLine($stderrText)
+                }
+              }
+              throw "Error: packaged ffr-export-gui.exe --self-test failed with icacls deny-write TEMP (exit code $($selfTest.ExitCode))"
+            }
+
+            $langChecks = @(
+              @{ Code = 'en'; Expected = 'Usage:' },
+              @{ Code = 'zh-Hans'; Expected = '用法' },
+              @{ Code = 'ja'; Expected = '使い方:' }
+            )
+            foreach ($check in $langChecks) {
+              $cliArgs = if ($check.Code -eq 'en') { @('--help') } else { @('--lang', $check.Code, '--help') }
+              $cliHelp = Start-Process -FilePath $packagedCliExe -ArgumentList $cliArgs -Wait -PassThru -NoNewWindow -RedirectStandardOutput $cliOutFile -RedirectStandardError $cliErrFile
+              if ($cliHelp.ExitCode -ne 0) {
+                if (Test-Path -LiteralPath $cliErrFile -PathType Leaf) {
+                  [Console]::Error.WriteLine((Get-Content -LiteralPath $cliErrFile -Raw -Encoding UTF8))
+                }
+                throw "Error: packaged ffr-export.exe ($($check.Code)) --help failed with icacls deny-write TEMP (exit code $($cliHelp.ExitCode))"
+              }
+              $helpOut = Get-Content -LiteralPath $cliOutFile -Raw -Encoding UTF8
+              if (-not $helpOut.Contains($check.Expected)) {
+                throw "Error: packaged ffr-export.exe ($($check.Code)) --help output did not contain expected localized marker."
+              }
+            }
+
+            $dbHelp = Start-Process -FilePath $packagedDbExe -ArgumentList @('--help') -Wait -PassThru -NoNewWindow -RedirectStandardOutput $dbOutFile -RedirectStandardError $dbErrFile
+            if ($dbHelp.ExitCode -ne 0) {
+              if (Test-Path -LiteralPath $dbErrFile -PathType Leaf) {
+                [Console]::Error.WriteLine((Get-Content -LiteralPath $dbErrFile -Raw -Encoding UTF8))
+              }
+              throw "Error: packaged ffr-db.exe --help failed with icacls deny-write TEMP (exit code $($dbHelp.ExitCode))"
+            }
+
+            # Lift the deny ACE before inspecting the directory; the check itself must not be blocked by it.
+            & icacls $deniedTempDir /remove:d '*S-1-1-0' | Out-Null
+            $leakedTempFiles = @(Get-ChildItem -LiteralPath $deniedTempDir -Force)
+            if ($leakedTempFiles.Count -ne 0) {
+              throw "Error: unexpected files appeared inside deny-write TEMP directory: $($leakedTempFiles.Name -join ', ')"
+            }
+
+            Write-Host "Release archive self-test passed (icacls deny-write TEMP/TMP): ffr-export-gui.exe --self-test, ffr-export.exe --help (en/zh-Hans/ja), ffr-db.exe --help"
+          } finally {
+            if ($hadTemp) { $env:TEMP = $previousTemp } else { Remove-Item Env:TEMP -ErrorAction SilentlyContinue }
+            if ($hadTmp) { $env:TMP = $previousTmp } else { Remove-Item Env:TMP -ErrorAction SilentlyContinue }
+            if ($hadAgp) { $env:AGP_HOME = $previousAgp } else { Remove-Item Env:AGP_HOME -ErrorAction SilentlyContinue }
+            if ($hadLang) { $env:AGP_LANG = $previousLang } else { Remove-Item Env:AGP_LANG -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $deniedTempDir) {
+              & icacls $deniedTempDir /remove:d '*S-1-1-0' 2>$null | Out-Null
+            }
+            if (Test-Path -LiteralPath $workDir) {
+              Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Prepare Release notes
+        shell: bash
+        run: |
+          ZIP_NAME="ffr-export-${RELEASE_VERSION}-win-x64.zip"
+          for required in "dist/${ZIP_NAME}" "dist/SHA256SUMS" "dist/known-builds.json"; do
+            if [[ ! -f "$required" ]]; then
+              echo "Error: missing release artifact: $required" >&2
+              exit 1
+            fi
+          done
+
+          cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
+          ## Notes
+
+          - This release **does not contain any game data** (only the exporter/builder executables, checksums, and the known-builds manifest).
+          - UI and CLI support **English (default)**, **Simplified Chinese (zh-Hans)**, and **Japanese (ja)** — switch anytime via the GUI top-right language dropdown, \`--lang\`, or \`AGP_LANG\`.
+          - A \`.usmap\` mapping file must be dumped from the running game. You can use the built-in one-click **Fetch .usmap** button in the GUI (\`ffr-export fetch-usmap\`) or dump it manually with UE4SS.
+          - After building, the database hashes are compared automatically against \`known-builds.json\`.
+          - All user data (\`db/\`, \`usmap/\`, \`cache/\`, \`logs/\`, \`settings.json\`) is stored under \`%USERPROFILE%\\.agp\\final-fantasy-resonance-export\\\` (or \`~/.agp/final-fantasy-resonance-export/\`; see [AGP packs specification](https://github.com/AutoGamePlaying/agp/blob/main/docs/packs.md)).
+
+          ## Quick Start (Windows)
+
+          1. Download \`${ZIP_NAME}\`, verify its checksum against \`SHA256SUMS\`, and extract it into \`%USERPROFILE%\\.agp\\\` (it extracts to \`final-fantasy-resonance-export\\bin\\...\`; you can also run it from any other folder—data is always written to \`~/.agp\`).
+          2. Double-click **\`final-fantasy-resonance-export\\bin\\ffr-export-gui.exe\`**:
+             - Automatically scans Steam libraries and locates the newest \`.usmap\` (or offers one-click **Fetch .usmap**);
+             - Click **Start Export** to build \`db\\ffr.sqlite\` via staging and check build hashes (previous version kept in \`db\\previous\\\`).
+          3. For CLI usage, run from \`final-fantasy-resonance-export\\bin\\\`:
+
+          \`\`\`powershell
+          ffr-export.exe build-db --game "<Steam Game Directory>" --usmap <file.usmap>
+          \`\`\`
+
+          ## Assets
+
+          - \`${ZIP_NAME}\`: Windows x64 archive with \`final-fantasy-resonance-export/bin/\` (\`ffr-export-gui.exe\`, \`ffr-export.exe\`, \`ffr-db.exe\`, sidecar DLLs, \`known-builds.json\`) and top-level \`README-Windows.txt\`, \`README.md\`, \`LICENSE\`, \`SHA256SUMS\`
+          - \`SHA256SUMS\`: SHA-256 checksums for release assets
+          - \`known-builds.json\`: Registered game versions and database hash manifest
+          EOF
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          name: ${{ github.ref_name }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          fail_on_unmatched_files: true
+          token: ${{ github.token }}
+          files: |
+            dist/ffr-export-${{ env.RELEASE_VERSION }}-win-x64.zip
+            dist/SHA256SUMS
+            dist/known-builds.json
