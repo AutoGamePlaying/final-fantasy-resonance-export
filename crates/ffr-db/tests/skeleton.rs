@@ -726,6 +726,7 @@ fn resolved_paths_follow_ffr_deps_and_require_explicit_jmap_and_snapshots() {
             "09_sequences",
             "10_snapshots",
             "11_links",
+            "12_events",
         ]
     );
 }

@@ -5,6 +5,7 @@
 pub mod assets;
 pub mod battle;
 pub mod datatable;
+pub mod events;
 pub mod input_ui;
 pub mod levels;
 pub mod links;
