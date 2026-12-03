@@ -26,3 +26,16 @@ CREATE TABLE build_issue (
     subject TEXT NOT NULL,
     detail TEXT NOT NULL
 );
+
+CREATE TABLE db_relation (
+    id INTEGER PRIMARY KEY,
+    from_table TEXT NOT NULL,
+    from_columns TEXT NOT NULL,
+    to_table TEXT NOT NULL,
+    to_columns TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('declared_fk', 'implicit')),
+    condition TEXT,
+    ref_count INTEGER NOT NULL DEFAULT 0 CHECK (ref_count >= 0),
+    hit_count INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+    note TEXT NOT NULL DEFAULT ''
+);

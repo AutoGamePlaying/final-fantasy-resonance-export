@@ -15,6 +15,7 @@ use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::build::{BuildIssue, SourceRecord, StageReport, StageStatus};
 use crate::error::{DbError, Result};
+use crate::relations::{DbRelationRow, read_relations_on_conn};
 use crate::schema::{META_KEY_SCHEMA_VERSION, SCHEMA_VERSION};
 use crate::util::{hex_encode, validate_readonly_sql};
 
@@ -313,6 +314,11 @@ impl GameDb {
             }
             Ok(out)
         })
+    }
+
+    /// Read all rows from `db_relation` ordered by `id`.
+    pub fn relations(&self) -> Result<Vec<DbRelationRow>> {
+        self.with_conn(read_relations_on_conn)
     }
 
     /// Collect database file size, `meta` entries, and per-table row counts.

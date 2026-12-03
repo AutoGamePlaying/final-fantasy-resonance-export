@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 use ffr_data::FFR_DEPS_ENV;
 use ffr_db::{
-    BuildInputs, BuildOptions, GameDb, ResolvedBuildPaths, Stage, build, hash_database,
-    resolve_db_path,
+    BuildInputs, BuildOptions, DbError, DbRelationRow, GameDb, RelationChange, RelationComparison,
+    RelationKind, ResolvedBuildPaths, Stage, build, compare_relations, hash_database,
+    read_relations_from_path, resolve_db_path,
 };
+use serde::Serialize;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,6 +39,8 @@ enum Command {
     Explain(SqlArgs),
     /// Run read-latency benchmarks against the database (cold first run + repeated p50/p99)
     Bench(BenchArgs),
+    /// Inspect registered table relations and hit rates, or compare two databases
+    Relations(RelationsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -118,9 +122,24 @@ struct BenchArgs {
     iterations: usize,
 }
 
+#[derive(Debug, Args)]
+struct RelationsArgs {
+    /// Database file path (default when omitted: $FFR_DEPS/ffr/db/ffr.sqlite)
+    #[arg(value_name = "DB", conflicts_with = "compare")]
+    db: Option<PathBuf>,
+
+    /// Compare relation coverage between an older database and a newer database
+    #[arg(long, num_args = 2, value_names = ["OLD_DB", "NEW_DB"])]
+    compare: Option<Vec<PathBuf>>,
+
+    /// Print output as JSON
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("错误：{err}");
             ExitCode::FAILURE
@@ -128,15 +147,34 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> ffr_db::Result<()> {
+fn run() -> ffr_db::Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Build(args) => run_build(args),
-        Command::Hash(args) => run_hash(args),
-        Command::Stats(args) => run_stats(args),
-        Command::Sql(args) => run_sql(args),
-        Command::Explain(args) => run_explain(args),
-        Command::Bench(args) => run_bench(args),
+        Command::Build(args) => {
+            run_build(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Hash(args) => {
+            run_hash(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Stats(args) => {
+            run_stats(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Sql(args) => {
+            run_sql(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Explain(args) => {
+            run_explain(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Bench(args) => {
+            run_bench(args)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Relations(args) => Ok(run_relations(args)),
     }
 }
 
@@ -628,7 +666,7 @@ fn first_dt_row_key(db: &GameDb) -> ffr_db::Result<Option<(String, String)>> {
         "SELECT t.path, r.row_name \
          FROM dt_table t \
          JOIN dt_row r ON r.table_id = t.id \
-         WHERE t.path = 'Unit/DT_UnitParameter' \
+         WHERE t.path = '/Game/Datatable/Unit/DT_UnitParameter' \
          ORDER BY r.row_name LIMIT 1",
     )?;
     let row = match rows.first() {
@@ -686,5 +724,365 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.2} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[derive(Serialize)]
+struct RelationJsonRow {
+    id: i64,
+    from_table: String,
+    from_columns: String,
+    to_table: String,
+    to_columns: String,
+    kind: RelationKind,
+    condition: Option<String>,
+    ref_count: u64,
+    hit_count: u64,
+    hit_rate: Option<f64>,
+    note: String,
+}
+
+impl From<&DbRelationRow> for RelationJsonRow {
+    fn from(row: &DbRelationRow) -> Self {
+        Self {
+            id: row.id,
+            from_table: row.from_table.clone(),
+            from_columns: row.from_columns.clone(),
+            to_table: row.to_table.clone(),
+            to_columns: row.to_columns.clone(),
+            kind: row.kind,
+            condition: row.condition.clone(),
+            ref_count: row.ref_count,
+            hit_count: row.hit_count,
+            hit_rate: row.hit_rate(),
+            note: row.note.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RelationsListJson {
+    database: String,
+    total: usize,
+    relations: Vec<RelationJsonRow>,
+}
+
+#[derive(Serialize)]
+struct RelationChangeJson {
+    from_table: String,
+    from_columns: String,
+    to_table: String,
+    to_columns: String,
+    condition: Option<String>,
+    old_ref_count: u64,
+    old_hit_count: u64,
+    old_hit_rate: Option<f64>,
+    new_ref_count: u64,
+    new_hit_count: u64,
+    new_hit_rate: Option<f64>,
+}
+
+impl From<&RelationChange> for RelationChangeJson {
+    fn from(ch: &RelationChange) -> Self {
+        Self {
+            from_table: ch.from_table.clone(),
+            from_columns: ch.from_columns.clone(),
+            to_table: ch.to_table.clone(),
+            to_columns: ch.to_columns.clone(),
+            condition: ch.condition.clone(),
+            old_ref_count: ch.old_ref_count,
+            old_hit_count: ch.old_hit_count,
+            old_hit_rate: ch.old_hit_rate(),
+            new_ref_count: ch.new_ref_count,
+            new_hit_count: ch.new_hit_count,
+            new_hit_rate: ch.new_hit_rate(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RelationsCompareJson {
+    old_database: String,
+    new_database: String,
+    ok: bool,
+    old_total: usize,
+    new_total: usize,
+    unchanged: usize,
+    regressed: Vec<RelationChangeJson>,
+    improved: Vec<RelationChangeJson>,
+    removed: Vec<RelationJsonRow>,
+    added: Vec<RelationJsonRow>,
+}
+
+fn run_relations(args: RelationsArgs) -> ExitCode {
+    if let Some(pair) = args.compare {
+        let old_path = &pair[0];
+        let new_path = &pair[1];
+        let old_rows = match load_relations_english(old_path, "old") {
+            Ok(rows) => rows,
+            Err(code) => return code,
+        };
+        let new_rows = match load_relations_english(new_path, "new") {
+            Ok(rows) => rows,
+            Err(code) => return code,
+        };
+        let cmp = compare_relations(&old_rows, &new_rows);
+        if args.json {
+            let payload = RelationsCompareJson {
+                old_database: old_path.display().to_string(),
+                new_database: new_path.display().to_string(),
+                ok: !cmp.has_failures(),
+                old_total: cmp.old_total,
+                new_total: cmp.new_total,
+                unchanged: cmp.unchanged,
+                regressed: cmp.regressed.iter().map(RelationChangeJson::from).collect(),
+                improved: cmp.improved.iter().map(RelationChangeJson::from).collect(),
+                removed: cmp.removed.iter().map(RelationJsonRow::from).collect(),
+                added: cmp.added.iter().map(RelationJsonRow::from).collect(),
+            };
+            match serde_json::to_string_pretty(&payload) {
+                Ok(text) => println!("{text}"),
+                Err(err) => {
+                    eprintln!("Error: failed to serialize comparison JSON: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            print_relation_comparison(old_path, new_path, &cmp);
+        }
+        return if cmp.has_failures() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
+    let db_path = match resolve_db_path(args.db.as_deref()) {
+        Ok(path) => path,
+        Err(DbError::MissingEnvVar { var }) => {
+            eprintln!(
+                "Error: environment variable {var} is not set; pass a database path explicitly or set {var}."
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("Error: failed to resolve database path: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rows = match load_relations_english(&db_path, "target") {
+        Ok(rows) => rows,
+        Err(code) => return code,
+    };
+
+    if args.json {
+        let payload = RelationsListJson {
+            database: db_path.display().to_string(),
+            total: rows.len(),
+            relations: rows.iter().map(RelationJsonRow::from).collect(),
+        };
+        match serde_json::to_string_pretty(&payload) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("Error: failed to serialize relations JSON: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print_relations_table(&db_path, &rows);
+    }
+    ExitCode::SUCCESS
+}
+
+fn load_relations_english(path: &Path, role: &str) -> Result<Vec<DbRelationRow>, ExitCode> {
+    match read_relations_from_path(path) {
+        Ok(rows) => Ok(rows),
+        Err(DbError::MissingRelationTable {
+            path,
+            schema_version,
+        }) => {
+            let ver_hint = match schema_version {
+                Some(v) => format!("schema v{v}; requires schema v5 or later with db_relation"),
+                None => "unknown schema version; requires schema v5 or later with db_relation"
+                    .to_owned(),
+            };
+            eprintln!(
+                "Error: {role} database '{}' does not contain table 'db_relation' ({ver_hint}).",
+                path.display()
+            );
+            Err(ExitCode::FAILURE)
+        }
+        Err(DbError::OpenFailed { path, detail }) => {
+            eprintln!(
+                "Error: failed to open {role} database '{}': {detail}",
+                path.display()
+            );
+            Err(ExitCode::FAILURE)
+        }
+        Err(err) => {
+            eprintln!(
+                "Error: failed to read 'db_relation' from {role} database '{}': {err}",
+                path.display()
+            );
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn format_hit_rate(ref_count: u64, hit_count: u64) -> String {
+    if ref_count == 0 {
+        "-".to_owned()
+    } else {
+        format!("{:.1}%", (hit_count as f64) * 100.0 / (ref_count as f64))
+    }
+}
+
+fn print_relations_table(path: &Path, rows: &[DbRelationRow]) {
+    let non_empty = rows.iter().filter(|r| r.ref_count > 0).count();
+    let full_hit = rows
+        .iter()
+        .filter(|r| r.ref_count > 0 && r.hit_count == r.ref_count)
+        .count();
+    let below_100 = rows
+        .iter()
+        .filter(|r| r.ref_count > 0 && r.hit_count < r.ref_count)
+        .count();
+    let below_90 = rows
+        .iter()
+        .filter(|r| r.ref_count > 0 && (u128::from(r.hit_count) * 10 < u128::from(r.ref_count) * 9))
+        .count();
+
+    println!("Database: {}", path.display());
+    println!(
+        "Relations: {} total ({non_empty} non-empty, {full_hit} at 100%, {below_100} below 100%, {below_90} below 90%)",
+        rows.len()
+    );
+    println!();
+    println!(
+        "{:>4}  {:<11}  {:>8}  {:>8}  {:>6}  Relation",
+        "ID", "Kind", "Refs", "Hits", "Rate"
+    );
+    println!(
+        "{}  {}  {}  {}  {}  {}",
+        "-".repeat(4),
+        "-".repeat(11),
+        "-".repeat(8),
+        "-".repeat(8),
+        "-".repeat(6),
+        "-".repeat(60)
+    );
+    for row in rows {
+        println!(
+            "{:>4}  {:<11}  {:>8}  {:>8}  {:>6}  {}",
+            row.id,
+            row.kind.as_str(),
+            row.ref_count,
+            row.hit_count,
+            format_hit_rate(row.ref_count, row.hit_count),
+            row.display_signature(),
+        );
+    }
+}
+
+fn print_relation_comparison(old_path: &Path, new_path: &Path, cmp: &RelationComparison) {
+    println!("Compare relations:");
+    println!(
+        "  Old: {} ({} relations)",
+        old_path.display(),
+        cmp.old_total
+    );
+    println!(
+        "  New: {} ({} relations)",
+        new_path.display(),
+        cmp.new_total
+    );
+    println!(
+        "  Summary: unchanged={}, improved={}, added={}, regressed={}, removed={}",
+        cmp.unchanged,
+        cmp.improved.len(),
+        cmp.added.len(),
+        cmp.regressed.len(),
+        cmp.removed.len()
+    );
+
+    if !cmp.removed.is_empty() {
+        println!();
+        println!("Removed relations ({}):", cmp.removed.len());
+        for row in &cmp.removed {
+            println!(
+                "  - {} (old: {}/{}, {})",
+                row.display_signature(),
+                row.hit_count,
+                row.ref_count,
+                format_hit_rate(row.ref_count, row.hit_count),
+            );
+        }
+    }
+
+    if !cmp.regressed.is_empty() {
+        println!();
+        println!("Regressed relations ({}):", cmp.regressed.len());
+        for ch in &cmp.regressed {
+            let old_pct = ch.old_hit_rate().unwrap_or(0.0) * 100.0;
+            let new_pct = ch.new_hit_rate().unwrap_or(0.0) * 100.0;
+            let delta = new_pct - old_pct;
+            println!(
+                "  - {}: {}/{} ({:.1}%) -> {}/{} ({:.1}%) [{:+.1} pp]",
+                ch.display_signature(),
+                ch.old_hit_count,
+                ch.old_ref_count,
+                old_pct,
+                ch.new_hit_count,
+                ch.new_ref_count,
+                new_pct,
+                delta,
+            );
+        }
+    }
+
+    if !cmp.improved.is_empty() {
+        println!();
+        println!("Improved relations ({}):", cmp.improved.len());
+        for ch in &cmp.improved {
+            let old_pct = ch.old_hit_rate().unwrap_or(0.0) * 100.0;
+            let new_pct = ch.new_hit_rate().unwrap_or(0.0) * 100.0;
+            let delta = new_pct - old_pct;
+            println!(
+                "  - {}: {}/{} ({:.1}%) -> {}/{} ({:.1}%) [{:+.1} pp]",
+                ch.display_signature(),
+                ch.old_hit_count,
+                ch.old_ref_count,
+                old_pct,
+                ch.new_hit_count,
+                ch.new_ref_count,
+                new_pct,
+                delta,
+            );
+        }
+    }
+
+    if !cmp.added.is_empty() {
+        println!();
+        println!("Added relations ({}):", cmp.added.len());
+        for row in &cmp.added {
+            println!(
+                "  - {} (new: {}/{}, {})",
+                row.display_signature(),
+                row.hit_count,
+                row.ref_count,
+                format_hit_rate(row.ref_count, row.hit_count),
+            );
+        }
+    }
+
+    println!();
+    if cmp.has_failures() {
+        println!(
+            "FAIL: detected {} hit-rate regression(s) and {} removed relation(s).",
+            cmp.regressed.len(),
+            cmp.removed.len()
+        );
+    } else {
+        println!("OK: no removed relations or hit-rate regressions.");
     }
 }

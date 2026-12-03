@@ -40,6 +40,17 @@ pub enum DbError {
         actual: u32,
     },
 
+    /// Database file does not contain the `db_relation` registry table (e.g. schema v4 or older).
+    #[error(
+        "数据库缺少 db_relation 关联登记表（{}，{}）；请使用 schema v5 及以上版本重新构建",
+        path.display(),
+        schema_version.map_or_else(|| "未知表结构版本".to_owned(), |v| format!("schema v{v}"))
+    )]
+    MissingRelationTable {
+        path: PathBuf,
+        schema_version: Option<u32>,
+    },
+
     /// Read-only query endpoint rejected a write, DDL, multi-statement, or non-query SQL string.
     #[error("只读查询拒绝执行该 SQL：{detail}")]
     WriteQueryRejected { detail: String },
