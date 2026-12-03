@@ -18,34 +18,41 @@ use std::path::{Path, PathBuf};
 
 use ffr_data::assets::level::{
     EventEntry, LevelExportDocument, LevelObject, LevelObjectData, LevelObjectKind, LevelSummary,
-    MapEdgeKind, Vec3, load_level_document, load_map_graph, validate_condition_expr,
+    MapEdgeKind, TreasurePlacement, Vec3, load_level_document, load_map_graph,
+    validate_condition_expr,
 };
 use ffr_data::world::{VariousShop, load_various_shops};
 use ffr_data::{DataError, DataStore};
 use rusqlite::{Connection, params};
 
 use crate::build::{
-    BuildInputs, ImportCtx, Stage, StageStats, StageStatus, record_logical_source_on_conn,
+    BuildInputs, ImportCtx, Stage, StageStats, StageStatus, UePathLookup, canonicalize_ue_path,
+    ensure_datatable_ue_path, load_table_path_lookup, record_logical_source_on_conn,
 };
 use crate::error::{DbError, Result};
 use crate::hash::hash_manifest_file;
+use crate::query::levels::TreasureMatch;
 use crate::record::encode_doc;
 
 /// World-area reference ID sets loaded from `04_world` tables if present and populated.
 struct WorldRefs {
     maps: Option<BTreeSet<i64>>,
+    map_same_ids: BTreeMap<i64, i64>,
     shops: Option<BTreeSet<i64>>,
     various_shops: Option<BTreeSet<i64>>,
     items: Option<BTreeSet<i64>>,
+    treasure_boxes: Option<BTreeSet<(i64, i64)>>,
 }
 
 impl WorldRefs {
     fn load(conn: &Connection) -> Result<Self> {
         Ok(Self {
             maps: load_id_set(conn, "map", &["id"])?,
+            map_same_ids: load_i64_pair_map(conn, "map", "id", "same_map_id")?,
             shops: load_id_set(conn, "shop", &["id", "shop_id"])?,
             various_shops: load_id_set(conn, "various_shop", &["id"])?,
             items: load_id_set(conn, "item", &["id"])?,
+            treasure_boxes: load_pair_id_set(conn, "treasure_box", "map_id", "id")?,
         })
     }
 
@@ -63,6 +70,9 @@ impl WorldRefs {
         if self.items.is_none() {
             names.push("item");
         }
+        if self.treasure_boxes.is_none() {
+            names.push("treasure_box");
+        }
         names
     }
 }
@@ -79,7 +89,12 @@ struct TransitionPointCandidate {
 
 /// Import exported level files and `_graph.json` into the `08_levels` tables.
 pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
-    let (stats, raw_manifest_sha256) = import_on_conn(ctx.tx(), ctx.inputs(), ctx.data_store())?;
+    let (stats, raw_manifest_sha256) = import_on_conn(
+        ctx.tx(),
+        ctx.inputs(),
+        ctx.data_store(),
+        ctx.canonical_asset_packages(),
+    )?;
     if stats.status == StageStatus::Ok {
         ctx.record_raw_source_hash("export-full/maps", raw_manifest_sha256);
     }
@@ -90,6 +105,7 @@ fn import_on_conn(
     conn: &Connection,
     inputs: &BuildInputs,
     data_store: Option<&DataStore>,
+    canonical_asset_packages: Option<&UePathLookup<()>>,
 ) -> Result<(StageStats, Option<String>)> {
     let Some(maps_dir) = inputs.maps.as_deref() else {
         return Ok((StageStats::skipped("未指定关卡目录（--maps）"), None));
@@ -143,6 +159,8 @@ fn import_on_conn(
     let world_refs = WorldRefs::load(conn)?;
     let (various_shop_expansions, used_export_various_shops) =
         load_various_shop_expansions(conn, data_store)?;
+    let asset_lookup = load_table_path_lookup(conn, "asset", "package_name")?;
+    let dt_lookup = load_table_path_lookup(conn, "dt_table", "path")?;
 
     let mut level_id_by_unique_name: BTreeMap<String, i64> = BTreeMap::new();
     let mut level_id_by_raw_name: BTreeMap<String, i64> = BTreeMap::new();
@@ -158,6 +176,9 @@ fn import_on_conn(
             &doc,
             &world_refs,
             &various_shop_expansions,
+            &asset_lookup,
+            canonical_asset_packages,
+            &dt_lookup,
             &mut level_id_by_unique_name,
             &mut level_id_by_raw_name,
             &mut level_id_by_map_and_raw_name,
@@ -346,6 +367,9 @@ fn import_on_conn(
                     )?;
                 }
             }
+            if effective_target_point.is_some_and(|p| p < 0) {
+                effective_target_point = None;
+            }
 
             let (x, y, z) = split_vec3(exit.location);
             edge_stmt
@@ -405,13 +429,16 @@ fn import_single_level(
     doc: &LevelExportDocument,
     world_refs: &WorldRefs,
     various_shop_expansions: &BTreeMap<i64, Vec<i64>>,
+    asset_lookup: &UePathLookup<()>,
+    canonical_asset_packages: Option<&UePathLookup<()>>,
+    dt_lookup: &UePathLookup<()>,
     level_id_by_unique_name: &mut BTreeMap<String, i64>,
     level_id_by_raw_name: &mut BTreeMap<String, i64>,
     level_id_by_map_and_raw_name: &mut BTreeMap<(i64, String), i64>,
     actor_id_by_level_and_name: &mut BTreeMap<(i64, String), i64>,
     tp_candidates: &mut BTreeMap<(i64, i64), Vec<TransitionPointCandidate>>,
 ) -> Result<u64> {
-    let lv = &doc.level;
+    let mut lv = doc.level.clone();
     let unique_name = lv.unique_name().to_owned();
     if level_id_by_unique_name.contains_key(&unique_name) {
         record_issue_on_conn(
@@ -434,13 +461,21 @@ fn import_single_level(
         )?;
     }
 
-    let level_doc_json = encode_doc("level", &unique_name, lv)?;
+    let (canonical_package_path, package_path_raw) = canonicalize_ue_path(
+        &lv.package_path,
+        (!asset_lookup.is_empty()).then_some(asset_lookup),
+        canonical_asset_packages,
+    );
+    lv.package_path = canonical_package_path;
+
+    let level_doc_json = encode_doc("level", &unique_name, &lv)?;
     let level_id = {
         let mut stmt = conn
             .prepare_cached(
                 "INSERT INTO level \
-                 (name, raw_name, path, package_path, sublevel_type, persistent_level, map_id, doc) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (name, raw_name, path, package_path, package_path_raw, sublevel_type, \
+                  persistent_level, map_id, doc) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )
             .map_err(|err| DbError::sqlite("准备写入 level", err))?;
         stmt.execute(params![
@@ -448,6 +483,7 @@ fn import_single_level(
             lv.name,
             lv.path,
             lv.package_path,
+            package_path_raw,
             lv.sublevel_type,
             lv.persistent_level,
             lv.map_id,
@@ -613,8 +649,11 @@ fn import_single_level(
     let mut obj_stmt = conn
         .prepare_cached(
             "INSERT INTO level_object \
-             (kind, map_id, level_id, actor_id, unique_id, ref_id, visible_condition, x, y, z, doc) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (kind, map_id, level_id, actor_id, unique_id, ref_id, ref_id_raw, \
+              treasure_map_id, treasure_id, treasure_data_map_id, treasure_match, \
+              actor_item_id, actor_item_num, actor_money, \
+              visible_condition, x, y, z, doc) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         )
         .map_err(|err| DbError::sqlite("准备写入 level_object", err))?;
 
@@ -709,20 +748,22 @@ fn import_single_level(
                 level_id,
                 local_actor_ids.get(&u.actor_name).copied(),
                 &obj,
+                None,
+                None,
             )?;
             inserted_rows = inserted_rows.saturating_add(1);
         }
 
         // 2. treasure_box
         for &tb in &sorted_treasure_boxes {
-            let ref_id = tb.item_id.map(|id| id.to_string());
+            let treasure_cols = resolve_treasure_box(tb, world_refs);
             let obj = LevelObject {
                 kind: LevelObjectKind::TreasureBox,
                 map_id: map_id_opt,
                 level_name: unique_name.clone(),
                 actor_name: tb.actor_name.clone(),
                 unique_id: tb.unique_id,
-                ref_id,
+                ref_id: None,
                 visible_condition: tb.visible_condition.clone(),
                 location: tb.location,
                 data: LevelObjectData::TreasureBox(tb.clone()),
@@ -733,6 +774,8 @@ fn import_single_level(
                 level_id,
                 local_actor_ids.get(&tb.actor_name).copied(),
                 &obj,
+                None,
+                Some(treasure_cols),
             )?;
             inserted_rows = inserted_rows.saturating_add(1);
         }
@@ -760,6 +803,8 @@ fn import_single_level(
                 level_id,
                 local_actor_ids.get(&et.actor_name).copied(),
                 &obj,
+                None,
+                None,
             )?;
             inserted_rows = inserted_rows.saturating_add(1);
         }
@@ -788,6 +833,8 @@ fn import_single_level(
                 level_id,
                 local_actor_ids.get(&tr.actor_name).copied(),
                 &obj,
+                None,
+                None,
             )?;
             inserted_rows = inserted_rows.saturating_add(1);
         }
@@ -806,7 +853,7 @@ fn import_single_level(
                 location: tp.location,
                 data: LevelObjectData::TransitionPoint(tp.clone()),
             };
-            insert_level_object(conn, &mut obj_stmt, level_id, actor_id, &obj)?;
+            insert_level_object(conn, &mut obj_stmt, level_id, actor_id, &obj, None, None)?;
             inserted_rows = inserted_rows.saturating_add(1);
 
             if let Some(mid) = map_id_opt {
@@ -844,6 +891,8 @@ fn import_single_level(
                 level_id,
                 local_actor_ids.get(&sp.actor_name).copied(),
                 &obj,
+                None,
+                None,
             )?;
             inserted_rows = inserted_rows.saturating_add(1);
         }
@@ -867,6 +916,8 @@ fn import_single_level(
                 level_id,
                 local_actor_ids.get(&sh.actor_name).copied(),
                 &obj,
+                None,
+                None,
             )?;
             inserted_rows = inserted_rows.saturating_add(1);
 
@@ -916,6 +967,8 @@ fn import_single_level(
                 level_id,
                 local_actor_ids.get(&inn.actor_name).copied(),
                 &obj,
+                None,
+                None,
             )?;
             inserted_rows = inserted_rows.saturating_add(1);
         }
@@ -940,17 +993,42 @@ fn import_single_level(
                 level_id,
                 local_actor_ids.get(&g.actor_name).copied(),
                 &obj,
+                None,
+                None,
             )?;
             inserted_rows = inserted_rows.saturating_add(1);
         }
 
         // 10. encounter_zone
+        let dt_opt = (!dt_lookup.is_empty()).then_some(dt_lookup);
+        let asset_opt = (!asset_lookup.is_empty())
+            .then_some(asset_lookup)
+            .or(canonical_asset_packages);
         for &ez in &sorted_encounter_zones {
-            let ref_id = ez.encount_datatable.clone().or_else(|| {
+            let raw_ref_id = ez.encount_datatable.clone().or_else(|| {
                 ez.terrain_datatables
                     .iter()
                     .find_map(|t| t.datatable.clone())
             });
+            let (ref_id, ref_id_raw) = match raw_ref_id {
+                Some(raw) => {
+                    let full = ensure_datatable_ue_path(&raw);
+                    let (canon, raw_diff) = canonicalize_ue_path(&full, dt_opt, asset_opt);
+                    (Some(canon), raw_diff)
+                }
+                None => (None, None),
+            };
+            let mut ez_doc = (*ez).clone();
+            if let Some(ref mut path) = ez_doc.encount_datatable {
+                let full = ensure_datatable_ue_path(path);
+                *path = canonicalize_ue_path(&full, dt_opt, asset_opt).0;
+            }
+            for terrain in &mut ez_doc.terrain_datatables {
+                if let Some(ref mut path) = terrain.datatable {
+                    let full = ensure_datatable_ue_path(path);
+                    *path = canonicalize_ue_path(&full, dt_opt, asset_opt).0;
+                }
+            }
             let obj = LevelObject {
                 kind: LevelObjectKind::EncounterZone,
                 map_id: map_id_opt,
@@ -960,7 +1038,7 @@ fn import_single_level(
                 ref_id,
                 visible_condition: ez.visible_condition.clone(),
                 location: ez.location,
-                data: LevelObjectData::EncounterZone(ez.clone()),
+                data: LevelObjectData::EncounterZone(ez_doc),
             };
             insert_level_object(
                 conn,
@@ -968,6 +1046,8 @@ fn import_single_level(
                 level_id,
                 local_actor_ids.get(&ez.actor_name).copied(),
                 &obj,
+                ref_id_raw.as_deref(),
+                None,
             )?;
             inserted_rows = inserted_rows.saturating_add(1);
         }
@@ -976,16 +1056,74 @@ fn import_single_level(
     Ok(inserted_rows)
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct TreasureBoxCols {
+    treasure_map_id: Option<i64>,
+    treasure_id: Option<i64>,
+    treasure_data_map_id: Option<i64>,
+    treasure_match: Option<TreasureMatch>,
+    actor_item_id: Option<i64>,
+    actor_item_num: Option<i64>,
+    actor_money: Option<i64>,
+}
+
+fn resolve_treasure_box(tb: &TreasurePlacement, world_refs: &WorldRefs) -> TreasureBoxCols {
+    let (treasure_map_id, treasure_id) = match (tb.map_id, tb.chest_id) {
+        (Some(tb_map_id), Some(chest_id)) => (Some(tb_map_id), Some(chest_id)),
+        _ => (None, None),
+    };
+    let has_actor_reward = tb.item_id.is_some() || tb.money.is_some();
+
+    let (treasure_match, treasure_data_map_id) = match &world_refs.treasure_boxes {
+        None => (None, None),
+        Some(treasure_boxes) => match (treasure_map_id, treasure_id) {
+            (Some(tb_map_id), Some(chest_id)) => {
+                if treasure_boxes.contains(&(tb_map_id, chest_id)) {
+                    (Some(TreasureMatch::Direct), Some(tb_map_id))
+                } else if let Some(&same_map_id) = world_refs.map_same_ids.get(&tb_map_id)
+                    && treasure_boxes.contains(&(same_map_id, chest_id))
+                {
+                    (Some(TreasureMatch::SameMap), Some(same_map_id))
+                } else if has_actor_reward {
+                    (Some(TreasureMatch::ActorOnly), None)
+                } else {
+                    (Some(TreasureMatch::Missing), None)
+                }
+            }
+            _ => {
+                if has_actor_reward {
+                    (Some(TreasureMatch::ActorOnly), None)
+                } else {
+                    (None, None)
+                }
+            }
+        },
+    };
+
+    TreasureBoxCols {
+        treasure_map_id,
+        treasure_id,
+        treasure_data_map_id,
+        treasure_match,
+        actor_item_id: tb.item_id,
+        actor_item_num: tb.item_num,
+        actor_money: tb.money,
+    }
+}
+
 fn insert_level_object(
     conn: &Connection,
     stmt: &mut rusqlite::CachedStatement<'_>,
     level_id: i64,
     actor_id: Option<i64>,
     obj: &LevelObject,
+    ref_id_raw: Option<&str>,
+    treasure: Option<TreasureBoxCols>,
 ) -> Result<i64> {
     let key = format!("{}:{}", obj.level_name, obj.actor_name);
     let doc_json = encode_doc("level_object", &key, obj)?;
     let (x, y, z) = split_vec3(obj.location);
+    let tc = treasure.unwrap_or_default();
     stmt.execute(params![
         obj.kind.as_str(),
         obj.map_id,
@@ -993,6 +1131,14 @@ fn insert_level_object(
         actor_id,
         obj.unique_id,
         obj.ref_id,
+        ref_id_raw,
+        tc.treasure_map_id,
+        tc.treasure_id,
+        tc.treasure_data_map_id,
+        tc.treasure_match.map(TreasureMatch::as_str),
+        tc.actor_item_id,
+        tc.actor_item_num,
+        tc.actor_money,
         obj.visible_condition,
         x,
         y,
@@ -1028,6 +1174,18 @@ fn validate_level_summary(
             "visibleCondition",
             tb.visible_condition.as_deref(),
         )?;
+        let resolved = resolve_treasure_box(tb, world_refs);
+        if resolved.treasure_match == Some(TreasureMatch::Missing)
+            && let (Some(tb_map_id), Some(chest_id)) =
+                (resolved.treasure_map_id, resolved.treasure_id)
+        {
+            record_issue_on_conn(
+                conn,
+                "dangling_treasure_box",
+                &subj,
+                &format!("宝箱 ({tb_map_id}, {chest_id}) 不存在于 treasure_box 表"),
+            )?;
+        }
         if let (Some(items), Some(item_id)) = (&world_refs.items, tb.item_id)
             && !items.contains(&item_id)
         {
@@ -1301,6 +1459,84 @@ fn load_various_shops_from_db(conn: &Connection) -> Result<Option<BTreeMap<i64, 
     Ok(None)
 }
 
+fn load_i64_pair_map(
+    conn: &Connection,
+    table: &str,
+    key_col: &str,
+    val_col: &str,
+) -> Result<BTreeMap<i64, i64>> {
+    let cols = table_columns(conn, table)?;
+    if cols.is_empty() || !cols.iter().any(|c| c == key_col) || !cols.iter().any(|c| c == val_col) {
+        return Ok(BTreeMap::new());
+    }
+
+    let sql = format!(
+        "SELECT \"{key_col}\", \"{val_col}\" FROM \"{table}\" \
+         WHERE \"{key_col}\" IS NOT NULL AND \"{val_col}\" IS NOT NULL"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| DbError::sqlite(format!("准备读取跨区域映射表 {table}"), err))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| DbError::sqlite(format!("查询跨区域映射表 {table}"), err))?;
+    let mut map = BTreeMap::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| DbError::sqlite(format!("读取表 {table} 映射列"), err))?
+    {
+        let k: i64 = row
+            .get(0)
+            .map_err(|err| DbError::sqlite(format!("读取 {table}.{key_col}"), err))?;
+        let v: i64 = row
+            .get(1)
+            .map_err(|err| DbError::sqlite(format!("读取 {table}.{val_col}"), err))?;
+        map.insert(k, v);
+    }
+    Ok(map)
+}
+
+fn load_pair_id_set(
+    conn: &Connection,
+    table: &str,
+    col_a: &str,
+    col_b: &str,
+) -> Result<Option<BTreeSet<(i64, i64)>>> {
+    let cols = table_columns(conn, table)?;
+    if cols.is_empty() || !cols.iter().any(|c| c == col_a) || !cols.iter().any(|c| c == col_b) {
+        return Ok(None);
+    }
+
+    let sql = format!(
+        "SELECT \"{col_a}\", \"{col_b}\" FROM \"{table}\" \
+         WHERE \"{col_a}\" IS NOT NULL AND \"{col_b}\" IS NOT NULL"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| DbError::sqlite(format!("准备读取跨区域校验表 {table}"), err))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| DbError::sqlite(format!("查询跨区域校验表 {table}"), err))?;
+    let mut pairs = BTreeSet::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| DbError::sqlite(format!("读取表 {table} 复合键列"), err))?
+    {
+        let a: i64 = row
+            .get(0)
+            .map_err(|err| DbError::sqlite(format!("读取 {table}.{col_a}"), err))?;
+        let b: i64 = row
+            .get(1)
+            .map_err(|err| DbError::sqlite(format!("读取 {table}.{col_b}"), err))?;
+        pairs.insert((a, b));
+    }
+    if pairs.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(pairs))
+    }
+}
+
 fn load_id_set(
     conn: &Connection,
     table: &str,
@@ -1402,6 +1638,8 @@ mod tests {
         // - shop: has 2001, 4001 (omits 1001 -> dangling_shop)
         // - various_shop: has 10001 expanding to 2001, 4001 (valid!)
         // - item: has 999 (omits 501 -> dangling_item)
+        // - treasure_box: has (100, 99) (omits (100, 1), which carries actor item 501 -> actor_only,
+        //   so it emits dangling_item but NOT dangling_treasure_box)
         conn.execute_batch(
             "CREATE TABLE map (id INTEGER PRIMARY KEY);
              CREATE TABLE shop (id INTEGER PRIMARY KEY);
@@ -1413,10 +1651,16 @@ mod tests {
                  accessory_shop_id INTEGER
              );
              CREATE TABLE item (id INTEGER PRIMARY KEY);
+             CREATE TABLE treasure_box (
+                 map_id INTEGER NOT NULL,
+                 id INTEGER NOT NULL,
+                 PRIMARY KEY (map_id, id)
+             );
              INSERT INTO map (id) VALUES (100), (200), (400);
              INSERT INTO shop (id) VALUES (2001), (4001);
              INSERT INTO various_shop VALUES (10001, NULL, 2001, 4001, NULL);
-             INSERT INTO item (id) VALUES (999);",
+             INSERT INTO item (id) VALUES (999);
+             INSERT INTO treasure_box (map_id, id) VALUES (100, 99);",
         )
         .expect("create mock world tables");
 
@@ -1427,7 +1671,8 @@ mod tests {
         };
         let store = DataStore::new(fixture.join("export"));
 
-        let (stats, _) = import_on_conn(&conn, &inputs, Some(&store)).expect("run levels import");
+        let (stats, _) =
+            import_on_conn(&conn, &inputs, Some(&store), None).expect("run levels import");
         assert!(
             stats.note.is_empty(),
             "expected no skipped cross-area checks when world tables exist, got: {}",
@@ -1461,6 +1706,22 @@ mod tests {
                 .iter()
                 .any(|(k, _, d)| k == "dangling_item" && d.contains("501")),
             "expected dangling_item for 501: {issues:?}"
+        );
+        assert!(
+            !issues.iter().any(|(k, _, _)| k == "dangling_treasure_box"),
+            "actor_only chest (100, 1) with actor_item_id=501 must not emit dangling_treasure_box: {issues:?}"
+        );
+        let chest_row: (Option<String>, Option<i64>, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT treasure_match, treasure_data_map_id, actor_item_id, actor_item_num \
+                 FROM level_object WHERE kind = 'treasure_box' AND treasure_map_id = 100 AND treasure_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("query actor_only chest");
+        assert_eq!(
+            chest_row,
+            (Some("actor_only".to_owned()), None, Some(501), Some(2))
         );
         assert!(
             !issues.iter().any(|(k, _, _)| k == "dangling_playable_unit"),

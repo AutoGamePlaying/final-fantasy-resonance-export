@@ -7,7 +7,8 @@ use std::path::Path;
 use ffr_data::assets::level::{
     LevelObjectData, LevelObjectKind, MapEdgeKind, Vec3, load_level_document, load_map_graph,
 };
-use ffr_db::query::levels::{ActorScope, sql};
+use ffr_db::query::levels::{ActorScope, TreasureMatch, sql};
+use ffr_db::query::world::ItemSource;
 use ffr_db::testing::{assert_db_uses_index, build_fixture_db_stages};
 use ffr_db::{GameDb, Stage, StageStatus};
 use rusqlite::params;
@@ -403,7 +404,8 @@ fn actors_near_rtree_boundaries_scopes_and_kind_filter() {
     assert_eq!(near_2d.len(), 1);
     assert_eq!(near_2d[0].object.actor_name, "BP_Npc_VariousShop");
 
-    // 7. `shop_locations` and `treasure_box_objects_for_item`.
+    // 7. `shop_locations` and `treasure_box_objects_for_item` (empty when `treasure_box` table is
+    //    unpopulated; full join behavior is covered in `treasure_box_join_and_dangling_issue`).
     let locs_2001 = db.shop_locations(2001).expect("shop_locations 2001");
     assert_eq!(locs_2001.len(), 1);
     assert_eq!(locs_2001[0].map_id, 100);
@@ -413,9 +415,10 @@ fn actors_near_rtree_boundaries_scopes_and_kind_filter() {
     let chest_objs = db
         .treasure_box_objects_for_item(501)
         .expect("treasure_box_objects_for_item 501");
-    assert_eq!(chest_objs.len(), 1);
-    assert_eq!(chest_objs[0].map_id, Some(100));
-    assert_eq!(chest_objs[0].kind, LevelObjectKind::TreasureBox);
+    assert!(
+        chest_objs.is_empty(),
+        "without Stage::World treasure_box rows, join must return empty: {chest_objs:?}"
+    );
 }
 
 #[test]
@@ -495,11 +498,13 @@ fn all_level_queries_use_indexes_without_full_table_scans() {
         ALL_LEVEL_TABLES,
     );
     assert_db_uses_index(db, sql::MAP_UNIT_NAMES_BY_ID, [1060_i64], &["map_unit"]);
+    let mut level_and_treasure_tables: Vec<&str> = ALL_LEVEL_TABLES.to_vec();
+    level_and_treasure_tables.push("treasure_box");
     assert_db_uses_index(
         db,
         sql::TREASURE_BOX_OBJECTS_BY_ITEM,
-        ["501"],
-        ALL_LEVEL_TABLES,
+        [501_i64],
+        &level_and_treasure_tables,
     );
     assert_db_uses_index(
         db,
@@ -560,6 +565,722 @@ fn all_level_queries_use_indexes_without_full_table_scans() {
             }),
             "expected R*Tree virtual table index in plan for {query_sql}: {plan:?}"
         );
+    }
+}
+
+#[test]
+fn treasure_box_join_shared_map_and_dangling_issue() {
+    use ffr_db::{BuildInputs, BuildOptions, build};
+    use std::fs;
+
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let export_dir = dir.path().join("export");
+    let maps_dir = dir.path().join("maps");
+    let dt_dir = export_dir.join("FFRS/Content/Datatable");
+
+    // Copy world fixture so Stage::World runs cleanly, then inject synthetic maps + treasure_box
+    // entries covering all four `treasure_match` outcomes: direct, same_map, actor_only, missing.
+    let world_fixture = ffr_db::testing::fixture_area_dir("world").join("export");
+    copy_dir_all(&world_fixture, &export_dir);
+
+    // Add two synthetic town versions (2010, 2011) sharing `sameMapId = 2099` (absent from `map`),
+    // plus an event map (5030) with no `treasure_box` table entries.
+    let map_path = dt_dir.join("Map/CDT_MapData_Prod.json");
+    let mut map_doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&map_path).expect("read map json"))
+            .expect("parse map json");
+    let base_town = map_doc[0]["Rows"]["FakeTown01"].clone();
+    let map_rows = map_doc[0]["Rows"].as_object_mut().expect("map rows");
+    for (row_key, id, same_id, lvl_stem) in [
+        ("FakeRoyalA", 2010, 2099, "Town_01Fake_10_PL"),
+        ("FakeRoyalB", 2011, 2099, "Town_01Fake_11_PL"),
+        ("FakeEventMap", 5030, -1, "Event_00Fake_81_PL"),
+    ] {
+        let mut row = base_town.clone();
+        row["ID"] = serde_json::json!(id);
+        row["sameMapId"] = serde_json::json!(same_id);
+        row["Level"]["AssetPathName"] =
+            serde_json::json!(format!("/Game/Map/Town/01Fake/{lvl_stem}.{lvl_stem}"));
+        map_rows.insert(row_key.to_owned(), row);
+    }
+    fs::write(&map_path, serde_json::to_string_pretty(&map_doc).unwrap()).expect("write map json");
+
+    let tb_path = dt_dir.join("Map/Gimmick/TreasureBox/CDT_MapGimmickTreasureBox.json");
+    let mut tb_doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&tb_path).expect("read treasure box json"))
+            .expect("parse treasure box json");
+    let tb_rows = tb_doc[0]["Rows"].as_object_mut().expect("treasure rows");
+    tb_rows.insert(
+        "Chest_Map3001_10".to_owned(),
+        serde_json::json!({
+            "mapId": 3001,
+            "ID": 10,
+            "ItemId": 1,
+            "ItemNum": 2,
+            "Money": 0,
+            "IsTrap": false,
+            "battleGroupId": -1,
+            "battleFinishEventId": "None"
+        }),
+    );
+    tb_rows.insert(
+        "Chest_Shared_Map3001_11".to_owned(),
+        serde_json::json!({
+            "mapId": 3001,
+            "ID": 11,
+            "ItemId": 1002,
+            "ItemNum": 1,
+            "Money": 0,
+            "IsTrap": false,
+            "battleGroupId": -1,
+            "battleFinishEventId": "None"
+        }),
+    );
+    tb_rows.insert(
+        "Chest_SameMap_2099_0".to_owned(),
+        serde_json::json!({
+            "mapId": 2099,
+            "ID": 0,
+            "ItemId": 1003,
+            "ItemNum": 3,
+            "Money": 0,
+            "IsTrap": false,
+            "battleGroupId": -1,
+            "battleFinishEventId": "None"
+        }),
+    );
+    tb_rows.insert(
+        "Chest_SameMap_2099_2".to_owned(),
+        serde_json::json!({
+            "mapId": 2099,
+            "ID": 2,
+            "ItemId": -1,
+            "ItemNum": 1,
+            "Money": 400,
+            "IsTrap": false,
+            "battleGroupId": -1,
+            "battleFinishEventId": "None"
+        }),
+    );
+    fs::write(&tb_path, serde_json::to_string_pretty(&tb_doc).unwrap()).expect("write tb json");
+
+    fs::create_dir_all(&maps_dir).expect("mkdir maps");
+    fs::write(
+        maps_dir.join("SharedChestLevel_GD.json"),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "level": {
+                "name": "SharedChestLevel_GD",
+                "outputFile": "SharedChestLevel_GD.json",
+                "path": "FFRS/Content/Map/SharedChestLevel_GD.umap",
+                "packagePath": "/Game/Map/SharedChestLevel_GD",
+                "sublevelType": "GD",
+                "persistentLevel": "SharedChestLevel_PL",
+                "persistentLevels": ["SharedChestLevel_PL"],
+                "mapId": 3001,
+                "mapIds": [3001, 3002],
+                "mapRowKey": "Shared",
+                "mapType": "eMapType::Dungeon",
+                "streamingLevels": [],
+                "actorCount": 0,
+                "gameActorCount": 0,
+                "engineActorCount": 0
+            },
+            "actors": [],
+            "summary": {
+                "mapUnits": [],
+                "treasureBoxes": [
+                    {
+                        "actorName": "BP_Chest_Normal",
+                        "label": null,
+                        "class": "/Game/BP/BP_TreasureBox.BP_TreasureBox_C",
+                        "uniqueId": 1,
+                        "chestId": 10,
+                        "mapId": 3001,
+                        "itemId": 1,
+                        "itemNum": 2,
+                        "money": null,
+                        "isTrap": false,
+                        "battleGroupId": null,
+                        "battleFinishEventId": null,
+                        "visibleCondition": null,
+                        "location": { "x": 10.0, "y": 20.0, "z": 0.0 }
+                    },
+                    {
+                        "actorName": "BP_Chest_Shared",
+                        "label": null,
+                        "class": "/Game/BP/BP_TreasureBox.BP_TreasureBox_C",
+                        "uniqueId": 2,
+                        "chestId": 11,
+                        "mapId": 3001,
+                        "itemId": 1002,
+                        "itemNum": 1,
+                        "money": null,
+                        "isTrap": false,
+                        "battleGroupId": null,
+                        "battleFinishEventId": null,
+                        "visibleCondition": null,
+                        "location": { "x": 30.0, "y": 40.0, "z": 0.0 }
+                    },
+                    {
+                        "actorName": "BP_Chest_OpenedNoId",
+                        "label": null,
+                        "class": "/Game/BP/BP_TreasureBox.BP_TreasureBox_C",
+                        "uniqueId": 4,
+                        "chestId": null,
+                        "mapId": 3001,
+                        "itemId": null,
+                        "itemNum": null,
+                        "money": null,
+                        "isTrap": null,
+                        "battleGroupId": null,
+                        "battleFinishEventId": null,
+                        "visibleCondition": null,
+                        "location": { "x": 70.0, "y": 80.0, "z": 0.0 }
+                    }
+                ],
+                "eventTriggers": [],
+                "transitions": [],
+                "transitionPoints": [],
+                "savePoints": [],
+                "shops": [],
+                "inns": [],
+                "gimmicks": [
+                    {
+                        "actorName": "BP_Door_1",
+                        "label": null,
+                        "class": "/Game/BP/BP_Door.BP_Door_C",
+                        "category": "Door",
+                        "uniqueId": 5,
+                        "interactType": null,
+                        "visibleCondition": null,
+                        "flagCondition": null,
+                        "events": [],
+                        "location": { "x": 90.0, "y": 0.0, "z": 0.0 }
+                    }
+                ],
+                "encounterZones": []
+            }
+        })
+        .to_string(),
+    )
+    .expect("write SharedChestLevel_GD.json");
+    fs::write(
+        maps_dir.join("SameMapTown_GD.json"),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "level": {
+                "name": "SameMapTown_GD",
+                "outputFile": "SameMapTown_GD.json",
+                "path": "FFRS/Content/Map/SameMapTown_GD.umap",
+                "packagePath": "/Game/Map/SameMapTown_GD",
+                "sublevelType": "GD",
+                "persistentLevel": "SameMapTown_PL",
+                "persistentLevels": ["SameMapTown_PL"],
+                "mapId": 2010,
+                "mapIds": [2010, 2011],
+                "mapRowKey": "FakeRoyalA",
+                "mapType": "eMapType::Town",
+                "streamingLevels": [],
+                "actorCount": 0,
+                "gameActorCount": 0,
+                "engineActorCount": 0
+            },
+            "actors": [],
+            "summary": {
+                "mapUnits": [],
+                "treasureBoxes": [
+                    {
+                        "actorName": "BP_Chest_SameMapItem",
+                        "label": null,
+                        "class": "/Game/BP/BP_TreasureBox.BP_TreasureBox_C",
+                        "uniqueId": 10,
+                        "chestId": 0,
+                        "mapId": 2010,
+                        "itemId": null,
+                        "itemNum": null,
+                        "money": null,
+                        "isTrap": null,
+                        "battleGroupId": null,
+                        "battleFinishEventId": null,
+                        "visibleCondition": null,
+                        "location": { "x": 110.0, "y": 120.0, "z": 0.0 }
+                    },
+                    {
+                        "actorName": "BP_Chest_SameMapMoney",
+                        "label": null,
+                        "class": "/Game/BP/BP_TreasureBox.BP_TreasureBox_C",
+                        "uniqueId": 11,
+                        "chestId": 2,
+                        "mapId": 2011,
+                        "itemId": null,
+                        "itemNum": null,
+                        "money": null,
+                        "isTrap": null,
+                        "battleGroupId": null,
+                        "battleFinishEventId": null,
+                        "visibleCondition": null,
+                        "location": { "x": 130.0, "y": 140.0, "z": 0.0 }
+                    }
+                ],
+                "eventTriggers": [],
+                "transitions": [],
+                "transitionPoints": [],
+                "savePoints": [],
+                "shops": [],
+                "inns": [],
+                "gimmicks": [],
+                "encounterZones": []
+            }
+        })
+        .to_string(),
+    )
+    .expect("write SameMapTown_GD.json");
+    fs::write(
+        maps_dir.join("EventChest_GD.json"),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "level": {
+                "name": "EventChest_GD",
+                "outputFile": "EventChest_GD.json",
+                "path": "FFRS/Content/Map/EventChest_GD.umap",
+                "packagePath": "/Game/Map/EventChest_GD",
+                "sublevelType": "GD",
+                "persistentLevel": "EventChest_PL",
+                "persistentLevels": ["EventChest_PL"],
+                "mapId": 5030,
+                "mapIds": [5030],
+                "mapRowKey": "FakeEventMap",
+                "mapType": "eMapType::Town",
+                "streamingLevels": [],
+                "actorCount": 0,
+                "gameActorCount": 0,
+                "engineActorCount": 0
+            },
+            "actors": [],
+            "summary": {
+                "mapUnits": [],
+                "treasureBoxes": [
+                    {
+                        "actorName": "BP_Chest_ActorOnlyNoNum",
+                        "label": null,
+                        "class": "/Game/BP/BP_TreasureBox.BP_TreasureBox_C",
+                        "uniqueId": 20,
+                        "chestId": 0,
+                        "mapId": 5030,
+                        "itemId": 500,
+                        "itemNum": null,
+                        "money": null,
+                        "isTrap": null,
+                        "battleGroupId": null,
+                        "battleFinishEventId": null,
+                        "visibleCondition": null,
+                        "location": { "x": 210.0, "y": 220.0, "z": 0.0 }
+                    },
+                    {
+                        "actorName": "BP_Chest_ActorOnlyWithNum",
+                        "label": null,
+                        "class": "/Game/BP/BP_TreasureBox.BP_TreasureBox_C",
+                        "uniqueId": 21,
+                        "chestId": 1,
+                        "mapId": 5030,
+                        "itemId": 1,
+                        "itemNum": 3,
+                        "money": null,
+                        "isTrap": false,
+                        "battleGroupId": null,
+                        "battleFinishEventId": null,
+                        "visibleCondition": null,
+                        "location": { "x": 230.0, "y": 240.0, "z": 0.0 }
+                    },
+                    {
+                        "actorName": "BP_Chest_ActorOnlyMoney",
+                        "label": null,
+                        "class": "/Game/BP/BP_TreasureBox.BP_TreasureBox_C",
+                        "uniqueId": 22,
+                        "chestId": 2,
+                        "mapId": 5030,
+                        "itemId": null,
+                        "itemNum": null,
+                        "money": 600,
+                        "isTrap": null,
+                        "battleGroupId": null,
+                        "battleFinishEventId": null,
+                        "visibleCondition": null,
+                        "location": { "x": 250.0, "y": 260.0, "z": 0.0 }
+                    },
+                    {
+                        "actorName": "BP_Chest_Missing",
+                        "label": null,
+                        "class": "/Game/BP/BP_TreasureBox.BP_TreasureBox_C",
+                        "uniqueId": 23,
+                        "chestId": 99,
+                        "mapId": 5030,
+                        "itemId": null,
+                        "itemNum": null,
+                        "money": null,
+                        "isTrap": null,
+                        "battleGroupId": null,
+                        "battleFinishEventId": null,
+                        "visibleCondition": null,
+                        "location": { "x": 270.0, "y": 280.0, "z": 0.0 }
+                    }
+                ],
+                "eventTriggers": [],
+                "transitions": [],
+                "transitionPoints": [],
+                "savePoints": [],
+                "shops": [],
+                "inns": [],
+                "gimmicks": [],
+                "encounterZones": []
+            }
+        })
+        .to_string(),
+    )
+    .expect("write EventChest_GD.json");
+    fs::write(
+        maps_dir.join("_graph.json"),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "maps": {},
+            "shopsByMap": {},
+            "shopToMaps": {},
+            "unmappedLevels": []
+        })
+        .to_string(),
+    )
+    .expect("write _graph.json");
+
+    let db_path = dir.path().join("treasure.sqlite");
+    let build_opts = |out: std::path::PathBuf| BuildOptions {
+        inputs: BuildInputs {
+            export: Some(export_dir.clone()),
+            maps: Some(maps_dir.clone()),
+            ..BuildInputs::default()
+        },
+        output: out,
+        stages: Some(vec![Stage::Text, Stage::World, Stage::Levels]),
+        game_build_id: Some("treasure-test".to_owned()),
+        threads: Some(1),
+    };
+    let rep1 = build(&build_opts(db_path.clone())).expect("build treasure db 1");
+    let db_path2 = dir.path().join("treasure_copy.sqlite");
+    let rep2 = build(&build_opts(db_path2.clone())).expect("build treasure db 2");
+    assert_eq!(rep1.file_sha256, rep2.file_sha256);
+    assert_eq!(rep1.content_sha256, rep2.content_sha256);
+
+    let db = GameDb::open(&db_path).expect("open treasure db");
+
+    // 1. Verify all new columns across all 4 `treasure_match` categories, opened NULL chests,
+    //    and non-treasure objects.
+    db.with_conn(|conn| {
+        let non_null_ref: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM level_object WHERE kind = 'treasure_box' AND ref_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count non-null ref_id");
+        assert_eq!(non_null_ref, 0);
+
+        let non_tb_cols: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM level_object \
+                 WHERE kind != 'treasure_box' \
+                   AND (treasure_map_id IS NOT NULL OR treasure_id IS NOT NULL \
+                        OR treasure_data_map_id IS NOT NULL OR treasure_match IS NOT NULL \
+                        OR actor_item_id IS NOT NULL OR actor_item_num IS NOT NULL \
+                        OR actor_money IS NOT NULL)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count non-treasure cols");
+        assert_eq!(non_tb_cols, 0);
+
+        let mut counts = std::collections::BTreeMap::<Option<String>, i64>::new();
+        let mut stmt = conn
+            .prepare(
+                "SELECT treasure_match, COUNT(*) FROM level_object \
+                 WHERE kind = 'treasure_box' GROUP BY treasure_match",
+            )
+            .expect("prepare match counts");
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)))
+            .expect("query match counts");
+        for r in rows {
+            let (k, v) = r.expect("match count row");
+            counts.insert(k, v);
+        }
+        assert_eq!(counts.get(&Some("direct".to_owned())), Some(&4));
+        assert_eq!(counts.get(&Some("same_map".to_owned())), Some(&4));
+        assert_eq!(counts.get(&Some("actor_only".to_owned())), Some(&3));
+        assert_eq!(counts.get(&Some("missing".to_owned())), Some(&1));
+        assert_eq!(counts.get(&None), Some(&2)); // BP_Chest_OpenedNoId * 2 maps
+
+        // Direct SQL JOIN via `(treasure_data_map_id, treasure_id)` hits all 8 direct + same_map rows.
+        let joined_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM level_object lo \
+                 JOIN treasure_box t \
+                   ON t.map_id = lo.treasure_data_map_id AND t.id = lo.treasure_id \
+                 WHERE lo.kind = 'treasure_box'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count direct+same_map join");
+        assert_eq!(joined_cnt, 8);
+
+        // Opened chest with chestId=null must have all treasure/actor columns NULL.
+        let opened: (Option<i64>, Option<i64>, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT treasure_map_id, treasure_id, treasure_data_map_id, treasure_match \
+                 FROM level_object WHERE kind = 'treasure_box' AND unique_id = 4 LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("opened chest row");
+        assert_eq!(opened, (None, None, None, None));
+
+        // Shared-map direct chest under map_id=3002 stores treasure_map_id=3001, treasure_data_map_id=3001.
+        let shared: (Option<i64>, Option<i64>, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT treasure_map_id, treasure_id, treasure_data_map_id, treasure_match \
+                 FROM level_object WHERE kind = 'treasure_box' AND map_id = 3002 AND unique_id = 2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("shared chest row");
+        assert_eq!(
+            shared,
+            (Some(3001), Some(11), Some(3001), Some("direct".to_owned()))
+        );
+
+        // same_map chest stores raw treasure_map_id=2010 and resolved treasure_data_map_id=2099.
+        let same_map_row: (Option<i64>, Option<i64>, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT treasure_map_id, treasure_id, treasure_data_map_id, treasure_match \
+                 FROM level_object WHERE kind = 'treasure_box' AND map_id = 2010 AND unique_id = 10",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("same_map chest row");
+        assert_eq!(
+            same_map_row,
+            (Some(2010), Some(0), Some(2099), Some("same_map".to_owned()))
+        );
+
+        // Actor-only columns stored verbatim from actor (including NULL item_num and money).
+        let actor_no_num: (Option<i64>, Option<i64>, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT actor_item_id, actor_item_num, actor_money, treasure_match \
+                 FROM level_object WHERE kind = 'treasure_box' AND unique_id = 20",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("actor_only no num row");
+        assert_eq!(
+            actor_no_num,
+            (Some(500), None, None, Some("actor_only".to_owned()))
+        );
+
+        let actor_money: (Option<i64>, Option<i64>, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT actor_item_id, actor_item_num, actor_money, treasure_match \
+                 FROM level_object WHERE kind = 'treasure_box' AND unique_id = 22",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("actor_only money row");
+        assert_eq!(
+            actor_money,
+            (None, None, Some(600), Some("actor_only".to_owned()))
+        );
+        Ok(())
+    })
+    .expect("sql checks");
+
+    // 2. `treasure_box_objects_for_item` covers direct, same_map, and actor_only with provenance.
+    let item_1 = db.treasure_box_objects_for_item(1).expect("chests for 1");
+    assert_eq!(item_1.len(), 3);
+    assert_eq!(
+        item_1
+            .iter()
+            .map(|c| (
+                c.object.map_id,
+                c.treasure_match,
+                c.treasure_data_map_id,
+                c.item_num
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some(3001), TreasureMatch::Direct, Some(3001), Some(2)),
+            (Some(3002), TreasureMatch::Direct, Some(3001), Some(2)),
+            (Some(5030), TreasureMatch::ActorOnly, None, Some(3)),
+        ]
+    );
+    assert!(item_1.iter().all(|c| c.object.ref_id.is_none()));
+
+    let item_1002 = db
+        .treasure_box_objects_for_item(1002)
+        .expect("chests for 1002");
+    assert_eq!(item_1002.len(), 2);
+    assert_eq!(
+        item_1002
+            .iter()
+            .map(|c| (c.object.map_id, c.treasure_match, c.treasure_data_map_id))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some(3001), TreasureMatch::Direct, Some(3001)),
+            (Some(3002), TreasureMatch::Direct, Some(3001)),
+        ]
+    );
+
+    let item_1003 = db
+        .treasure_box_objects_for_item(1003)
+        .expect("chests for 1003 (same_map)");
+    assert_eq!(
+        item_1003
+            .iter()
+            .map(|c| (
+                c.object.map_id,
+                c.treasure_match,
+                c.treasure_data_map_id,
+                c.item_num
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some(2010), TreasureMatch::SameMap, Some(2099), Some(3)),
+            (Some(2011), TreasureMatch::SameMap, Some(2099), Some(3)),
+        ]
+    );
+
+    let item_500 = db
+        .treasure_box_objects_for_item(500)
+        .expect("chests for 500 (actor_only)");
+    assert_eq!(item_500.len(), 1);
+    assert_eq!(item_500[0].object.map_id, Some(5030));
+    assert_eq!(item_500[0].treasure_match, TreasureMatch::ActorOnly);
+    assert_eq!(item_500[0].treasure_data_map_id, None);
+    assert_eq!(item_500[0].item_num, None);
+
+    // 3. `item_sources` also surfaces direct, same_map, and actor_only treasure sources.
+    let sources_1003: Vec<_> = db
+        .item_sources(1003)
+        .expect("item_sources 1003")
+        .into_iter()
+        .filter(|s| matches!(s, ItemSource::TreasureBox { .. }))
+        .collect();
+    assert_eq!(sources_1003.len(), 2);
+    assert!(sources_1003.iter().all(|s| matches!(
+        s,
+        ItemSource::TreasureBox {
+            map_id: 2010 | 2011,
+            box_id: 0,
+            count: 3,
+            treasure_match: Some(TreasureMatch::SameMap),
+            treasure_data_map_id: Some(2099),
+            ..
+        }
+    )));
+
+    let sources_500: Vec<_> = db
+        .item_sources(500)
+        .expect("item_sources 500")
+        .into_iter()
+        .filter(|s| matches!(s, ItemSource::TreasureBox { .. }))
+        .collect();
+    assert!(sources_500.iter().any(|s| matches!(
+        s,
+        ItemSource::TreasureBox {
+            map_id: 5030,
+            box_id: 0,
+            count: 1,
+            treasure_match: Some(TreasureMatch::ActorOnly),
+            treasure_data_map_id: None,
+            ..
+        }
+    )));
+
+    let sources_1: Vec<_> = db
+        .item_sources(1)
+        .expect("item_sources 1")
+        .into_iter()
+        .filter(|s| matches!(s, ItemSource::TreasureBox { .. }))
+        .collect();
+    assert!(sources_1.iter().any(|s| matches!(
+        s,
+        ItemSource::TreasureBox {
+            map_id: 3001,
+            box_id: 10,
+            count: 2,
+            treasure_match: Some(TreasureMatch::Direct),
+            treasure_data_map_id: Some(3001),
+            ..
+        }
+    )));
+    assert!(sources_1.iter().any(|s| matches!(
+        s,
+        ItemSource::TreasureBox {
+            map_id: 5030,
+            box_id: 1,
+            count: 3,
+            treasure_match: Some(TreasureMatch::ActorOnly),
+            treasure_data_map_id: None,
+            ..
+        }
+    )));
+
+    // 4. `dangling_treasure_box` ONLY recorded for `missing` `(5030, 99)` (NOT same_map,
+    //    NOT actor_only, NOT opened chest with null id).
+    let dangling: Vec<_> = db
+        .build_issues()
+        .expect("build issues")
+        .into_iter()
+        .filter(|i| i.stage == "levels" && i.kind == "dangling_treasure_box")
+        .collect();
+    assert_eq!(dangling.len(), 1, "issues={dangling:?}");
+    assert_eq!(dangling[0].subject, "EventChest_GD:BP_Chest_Missing");
+    assert!(dangling[0].detail.contains("(5030, 99)"));
+
+    // 5. `db_relation` recorded:
+    //    - `(treasure_data_map_id, treasure_id) -> treasure_box.(map_id, id)` = 8/8 (4 direct + 4 same_map)
+    //    - `actor_item_id -> item.id` = 6 refs (2*item1 + 2*item1002 + 1*item500 + 1*item1), 4 hits (item 1002 not in item table)
+    let rels = db.relations().expect("read db_relation");
+    let tb_rel = rels
+        .iter()
+        .find(|r| {
+            r.from_table == "level_object"
+                && r.from_columns == "treasure_data_map_id,treasure_id"
+                && r.to_table == "treasure_box"
+        })
+        .expect("treasure_box relation registered");
+    assert_eq!(tb_rel.ref_count, 8);
+    assert_eq!(tb_rel.hit_count, 8);
+
+    let actor_item_rel = rels
+        .iter()
+        .find(|r| {
+            r.from_table == "level_object"
+                && r.from_columns == "actor_item_id"
+                && r.to_table == "item"
+        })
+        .expect("actor_item_id relation registered");
+    assert_eq!(actor_item_rel.ref_count, 6);
+    assert_eq!(actor_item_rel.hit_count, 4);
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).expect("mkdir dst");
+    for entry in std::fs::read_dir(src).expect("read src") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file type");
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copy file");
+        }
     }
 }
 

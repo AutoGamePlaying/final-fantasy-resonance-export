@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ffr_data::assets::level::{LevelObject, LevelObjectData};
 use ffr_data::world::{
     Inn, Item, MapFacility, MapInfo, MapIsland, MapRegion, MapReleaseCondition, Quest,
     QuestBoardEntry, SavePoint, SavePointCommand, Shop, ShopItem, TeleportPoint, TreasureBox,
@@ -19,8 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::GameDb;
 use crate::error::{DbError, Result};
+use crate::query::levels::TreasureMatch;
 use crate::query::text::{
-    UntranslatedField, fts_column_phrase, like_pattern, query_untranslated_pair_key,
+    UntranslatedField, fts_name_column_phrase, like_pattern, query_untranslated_pair_key,
     query_untranslated_single_key,
 };
 use crate::record::{decode_doc, query_doc_opt, query_docs, query_keyed_doc_opt};
@@ -112,13 +114,23 @@ impl ItemDropKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemSource {
-    /// Static treasure box (`CDT_MapGimmickTreasureBox`).
+    /// Treasure box (`CDT_MapGimmickTreasureBox` direct / `same_map` fallback, or actor-only
+    /// placement in `level_object`).
     TreasureBox {
         map_id: i64,
         map_name_zh: Option<String>,
         box_id: i64,
         count: i64,
         is_trap: bool,
+        /// Match provenance resolved against `level_object` (`direct`, `same_map`, or
+        /// `actor_only`), or `None` when the `treasure_box` row has no placed `level_object`
+        /// (e.g. world-only build or unplaced table row).
+        #[serde(default)]
+        treasure_match: Option<TreasureMatch>,
+        /// Underlying `treasure_box.map_id` (`Some` for `direct`, `same_map`, and unplaced
+        /// table entries; `None` for `actor_only`).
+        #[serde(default)]
+        treasure_data_map_id: Option<i64>,
     },
     /// Purchasable shop stock (`DT_ShopList`).
     Shop {
@@ -150,6 +162,38 @@ pub enum ItemSource {
     },
 }
 
+/// Exposed SQL statements used by `04_world` treasure-source queries so integration tests can
+/// verify their exact query plans with `assert_db_uses_index`.
+pub mod sql {
+    pub const ITEM_SOURCE_TREASURE_BOXES: &str = "\
+        SELECT tb.map_id, m.id, m.name_zh, tb.id, tb.item_num, tb.is_trap \
+        FROM treasure_box tb \
+        LEFT JOIN map m ON m.id = tb.map_id \
+        WHERE tb.item_id = ?1 \
+        ORDER BY tb.map_id, tb.id";
+
+    pub const ITEM_SOURCE_TREASURE_PLACEMENTS: &str = "\
+        SELECT lo.map_id, m.name_zh, lo.treasure_match \
+        FROM level_object lo \
+        LEFT JOIN map m ON m.id = lo.map_id \
+        WHERE lo.treasure_data_map_id = ?1 \
+          AND lo.treasure_id = ?2 \
+          AND lo.kind = 'treasure_box' \
+          AND lo.treasure_match IN ('direct', 'same_map') \
+        ORDER BY lo.map_id, lo.id";
+
+    pub const ITEM_SOURCE_ACTOR_ONLY_TREASURE_BOXES: &str = "\
+        SELECT \
+            lo.id, COALESCE(lo.map_id, lo.treasure_map_id), m.name_zh, \
+            lo.treasure_id, lo.actor_item_num, lo.doc \
+        FROM level_object lo \
+        LEFT JOIN map m ON m.id = COALESCE(lo.map_id, lo.treasure_map_id) \
+        WHERE lo.actor_item_id = ?1 \
+          AND lo.kind = 'treasure_box' \
+          AND lo.treasure_match = 'actor_only' \
+        ORDER BY lo.id";
+}
+
 impl GameDb {
     // ---- Maps, islands, regions, save/teleport points, links ----
 
@@ -177,9 +221,9 @@ impl GameDb {
 
     /// Search maps whose localized name in `lang` contains `query` (ordered by map ID).
     ///
-    /// Uses `world_name_fts` (3-column trigram index with column filter) when `query` has at least
-    /// 3 characters and the per-language partial covering index on `world_name` for 1-2 character
-    /// queries. Never falls back to Japanese when `lang != "ja"`.
+    /// Uses `map_fts` (3-column trigram external-content index on `map` with column filter) when
+    /// `query` has at least 3 characters and the per-language partial covering index on `map` for
+    /// 1-2 character queries. Never falls back to Japanese when `lang != "ja"`.
     pub fn maps_by_name(&self, query: &str, lang: &str) -> Result<Vec<MapInfo>> {
         let needle = query.trim();
         if needle.is_empty() {
@@ -190,16 +234,14 @@ impl GameDb {
         };
         self.with_conn(|conn| {
             if needle.chars().count() >= 3 {
-                let fts_query = fts_column_phrase(col, needle);
+                let fts_query = fts_name_column_phrase(col, needle);
                 query_docs(
                     conn,
                     "map",
                     "SELECT m.id, m.doc \
-                     FROM world_name_fts \
-                     JOIN world_name w ON w.id = world_name_fts.rowid \
-                     JOIN map m ON m.id = w.entity_id \
-                     WHERE world_name_fts MATCH ?1 \
-                       AND w.entity_kind = 'map' \
+                     FROM map_fts \
+                     JOIN map m ON m.id = map_fts.rowid \
+                     WHERE map_fts MATCH ?1 \
                      ORDER BY m.id",
                     [fts_query],
                 )
@@ -211,11 +253,11 @@ impl GameDb {
                             conn,
                             "map",
                             "SELECT m.id, m.doc \
-                             FROM world_name w INDEXED BY idx_world_name_en_lower \
-                             JOIN map m ON m.id = w.entity_id \
-                             WHERE w.entity_kind = 'map' \
-                               AND w.en_lower IS NOT NULL \
-                               AND instr(w.en_lower, ?1) > 0 \
+                             FROM map m \
+                             WHERE m.id IN ( \
+                                 SELECT id FROM map INDEXED BY idx_map_name_en_nocase \
+                                 WHERE name_en IS NOT NULL AND instr(lower(name_en), ?1) > 0 \
+                             ) \
                              ORDER BY m.id",
                             [lower],
                         )
@@ -226,11 +268,11 @@ impl GameDb {
                             conn,
                             "map",
                             "SELECT m.id, m.doc \
-                             FROM world_name w INDEXED BY idx_world_name_ja \
-                             JOIN map m ON m.id = w.entity_id \
-                             WHERE w.entity_kind = 'map' \
-                               AND w.ja IS NOT NULL \
-                               AND w.ja LIKE ?1 ESCAPE '\\' \
+                             FROM map m \
+                             WHERE m.id IN ( \
+                                 SELECT id FROM map INDEXED BY idx_map_name_ja \
+                                 WHERE name_ja IS NOT NULL AND name_ja LIKE ?1 ESCAPE '\\' \
+                             ) \
                              ORDER BY m.id",
                             [pattern],
                         )
@@ -241,11 +283,11 @@ impl GameDb {
                             conn,
                             "map",
                             "SELECT m.id, m.doc \
-                             FROM world_name w INDEXED BY idx_world_name_zh \
-                             JOIN map m ON m.id = w.entity_id \
-                             WHERE w.entity_kind = 'map' \
-                               AND w.zh IS NOT NULL \
-                               AND w.zh LIKE ?1 ESCAPE '\\' \
+                             FROM map m \
+                             WHERE m.id IN ( \
+                                 SELECT id FROM map INDEXED BY idx_map_name_zh \
+                                 WHERE name_zh IS NOT NULL AND name_zh LIKE ?1 ESCAPE '\\' \
+                             ) \
                              ORDER BY m.id",
                             [pattern],
                         )
@@ -495,9 +537,9 @@ impl GameDb {
 
     /// Search items whose localized name in `lang` contains `query` (ordered by item ID).
     ///
-    /// Uses `world_name_fts` (3-column trigram index with column filter) when `query` has at least
-    /// 3 characters and the per-language partial covering index on `world_name` for 1-2 character
-    /// queries. Never falls back to Japanese when `lang != "ja"`.
+    /// Uses `item_fts` (3-column trigram external-content index on `item` with column filter) when
+    /// `query` has at least 3 characters and the per-language partial covering index on `item` for
+    /// 1-2 character queries. Never falls back to Japanese when `lang != "ja"`.
     pub fn items_by_name(&self, query: &str, lang: &str) -> Result<Vec<Item>> {
         let needle = query.trim();
         if needle.is_empty() {
@@ -508,16 +550,14 @@ impl GameDb {
         };
         self.with_conn(|conn| {
             if needle.chars().count() >= 3 {
-                let fts_query = fts_column_phrase(col, needle);
+                let fts_query = fts_name_column_phrase(col, needle);
                 query_docs(
                     conn,
                     "item",
                     "SELECT i.id, i.doc \
-                     FROM world_name_fts \
-                     JOIN world_name w ON w.id = world_name_fts.rowid \
-                     JOIN item i ON i.id = w.entity_id \
-                     WHERE world_name_fts MATCH ?1 \
-                       AND w.entity_kind = 'item' \
+                     FROM item_fts \
+                     JOIN item i ON i.id = item_fts.rowid \
+                     WHERE item_fts MATCH ?1 \
                      ORDER BY i.id",
                     [fts_query],
                 )
@@ -529,11 +569,11 @@ impl GameDb {
                             conn,
                             "item",
                             "SELECT i.id, i.doc \
-                             FROM world_name w INDEXED BY idx_world_name_en_lower \
-                             JOIN item i ON i.id = w.entity_id \
-                             WHERE w.entity_kind = 'item' \
-                               AND w.en_lower IS NOT NULL \
-                               AND instr(w.en_lower, ?1) > 0 \
+                             FROM item i \
+                             WHERE i.id IN ( \
+                                 SELECT id FROM item INDEXED BY idx_item_name_en_nocase \
+                                 WHERE name_en IS NOT NULL AND instr(lower(name_en), ?1) > 0 \
+                             ) \
                              ORDER BY i.id",
                             [lower],
                         )
@@ -544,11 +584,11 @@ impl GameDb {
                             conn,
                             "item",
                             "SELECT i.id, i.doc \
-                             FROM world_name w INDEXED BY idx_world_name_ja \
-                             JOIN item i ON i.id = w.entity_id \
-                             WHERE w.entity_kind = 'item' \
-                               AND w.ja IS NOT NULL \
-                               AND w.ja LIKE ?1 ESCAPE '\\' \
+                             FROM item i \
+                             WHERE i.id IN ( \
+                                 SELECT id FROM item INDEXED BY idx_item_name_ja \
+                                 WHERE name_ja IS NOT NULL AND name_ja LIKE ?1 ESCAPE '\\' \
+                             ) \
                              ORDER BY i.id",
                             [pattern],
                         )
@@ -559,11 +599,11 @@ impl GameDb {
                             conn,
                             "item",
                             "SELECT i.id, i.doc \
-                             FROM world_name w INDEXED BY idx_world_name_zh \
-                             JOIN item i ON i.id = w.entity_id \
-                             WHERE w.entity_kind = 'item' \
-                               AND w.zh IS NOT NULL \
-                               AND w.zh LIKE ?1 ESCAPE '\\' \
+                             FROM item i \
+                             WHERE i.id IN ( \
+                                 SELECT id FROM item INDEXED BY idx_item_name_zh \
+                                 WHERE name_zh IS NOT NULL AND name_zh LIKE ?1 ESCAPE '\\' \
+                             ) \
                              ORDER BY i.id",
                             [pattern],
                         )
@@ -579,43 +619,190 @@ impl GameDb {
         self.with_conn(|conn| {
             let mut sources = Vec::new();
 
-            // 1. Treasure boxes
+            // 1. Treasure boxes (direct, same_map fallback, unplaced table entries, and actor_only)
             {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT tb.map_id, m.name_zh, tb.id, tb.item_num, tb.is_trap \
-                         FROM treasure_box tb \
-                         LEFT JOIN map m ON m.id = tb.map_id \
-                         WHERE tb.item_id = ?1 \
-                         ORDER BY tb.map_id, tb.id",
-                    )
+                let mut treasure_sources: Vec<(i64, i64, Option<i64>, ItemSource)> = Vec::new();
+
+                let mut tb_stmt = conn
+                    .prepare_cached(sql::ITEM_SOURCE_TREASURE_BOXES)
                     .map_err(|err| DbError::sqlite("准备查询道具宝箱来源", err))?;
-                let mut rows = stmt
+                let mut placement_stmt = conn
+                    .prepare_cached(sql::ITEM_SOURCE_TREASURE_PLACEMENTS)
+                    .map_err(|err| DbError::sqlite("准备查询宝箱关卡匹配来源", err))?;
+                let mut tb_rows = tb_stmt
                     .query([item_id])
                     .map_err(|err| DbError::sqlite("查询道具宝箱来源", err))?;
-                while let Some(row) = rows
+                while let Some(row) = tb_rows
                     .next()
                     .map_err(|err| DbError::sqlite("读取道具宝箱来源行", err))?
                 {
-                    let is_trap_i64: i64 = row
+                    let tb_map_id: i64 = row
+                        .get(0)
+                        .map_err(|err| DbError::sqlite("读取 treasure_box.map_id", err))?;
+                    let map_exists_id: Option<i64> = row
+                        .get(1)
+                        .map_err(|err| DbError::sqlite("读取 map.id", err))?;
+                    let map_name_zh: Option<String> = row
+                        .get(2)
+                        .map_err(|err| DbError::sqlite("读取 map.name_zh", err))?;
+                    let box_id: i64 = row
+                        .get(3)
+                        .map_err(|err| DbError::sqlite("读取 treasure_box.id", err))?;
+                    let count: i64 = row
                         .get(4)
+                        .map_err(|err| DbError::sqlite("读取 treasure_box.item_num", err))?;
+                    let is_trap_i64: i64 = row
+                        .get(5)
                         .map_err(|err| DbError::sqlite("读取 treasure_box.is_trap", err))?;
-                    sources.push(ItemSource::TreasureBox {
-                        map_id: row
+                    let is_trap = is_trap_i64 != 0;
+
+                    let mut has_direct = false;
+                    let mut same_map_targets: BTreeMap<i64, Option<String>> = BTreeMap::new();
+                    let mut p_rows = placement_stmt
+                        .query(params![tb_map_id, box_id])
+                        .map_err(|err| DbError::sqlite("查询宝箱关卡匹配", err))?;
+                    while let Some(prow) = p_rows
+                        .next()
+                        .map_err(|err| DbError::sqlite("读取宝箱关卡匹配行", err))?
+                    {
+                        let lo_map_id: Option<i64> = prow
                             .get(0)
-                            .map_err(|err| DbError::sqlite("读取 treasure_box.map_id", err))?,
-                        map_name_zh: row
+                            .map_err(|err| DbError::sqlite("读取 level_object.map_id", err))?;
+                        let lo_map_name_zh: Option<String> = prow
                             .get(1)
-                            .map_err(|err| DbError::sqlite("读取 map.name_zh", err))?,
-                        box_id: row
-                            .get(2)
-                            .map_err(|err| DbError::sqlite("读取 treasure_box.id", err))?,
-                        count: row
-                            .get(3)
-                            .map_err(|err| DbError::sqlite("读取 treasure_box.item_num", err))?,
-                        is_trap: is_trap_i64 != 0,
-                    });
+                            .map_err(|err| DbError::sqlite("读取 map.name_zh", err))?;
+                        let match_str: String = prow.get(2).map_err(|err| {
+                            DbError::sqlite("读取 level_object.treasure_match", err)
+                        })?;
+                        match TreasureMatch::parse(&match_str) {
+                            Some(TreasureMatch::Direct) => has_direct = true,
+                            Some(TreasureMatch::SameMap) => {
+                                if let Some(mid) = lo_map_id {
+                                    same_map_targets.entry(mid).or_insert(lo_map_name_zh);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // If `tb_map_id` is a shared virtual ID (not in `map`) with only `same_map`
+                    // placements (e.g. map 2001 shared by 2010/2011/2017), surface the concrete
+                    // placement maps with `treasure_match = same_map` and `treasure_data_map_id`.
+                    if !has_direct && map_exists_id.is_none() && !same_map_targets.is_empty() {
+                        for (lo_map_id, lo_map_name_zh) in same_map_targets {
+                            treasure_sources.push((
+                                lo_map_id,
+                                box_id,
+                                Some(tb_map_id),
+                                ItemSource::TreasureBox {
+                                    map_id: lo_map_id,
+                                    map_name_zh: lo_map_name_zh,
+                                    box_id,
+                                    count,
+                                    is_trap,
+                                    treasure_match: Some(TreasureMatch::SameMap),
+                                    treasure_data_map_id: Some(tb_map_id),
+                                },
+                            ));
+                        }
+                    } else {
+                        treasure_sources.push((
+                            tb_map_id,
+                            box_id,
+                            Some(tb_map_id),
+                            ItemSource::TreasureBox {
+                                map_id: tb_map_id,
+                                map_name_zh,
+                                box_id,
+                                count,
+                                is_trap,
+                                treasure_match: has_direct.then_some(TreasureMatch::Direct),
+                                treasure_data_map_id: Some(tb_map_id),
+                            },
+                        ));
+                        for (lo_map_id, lo_map_name_zh) in same_map_targets {
+                            if lo_map_id != tb_map_id {
+                                treasure_sources.push((
+                                    lo_map_id,
+                                    box_id,
+                                    Some(tb_map_id),
+                                    ItemSource::TreasureBox {
+                                        map_id: lo_map_id,
+                                        map_name_zh: lo_map_name_zh,
+                                        box_id,
+                                        count,
+                                        is_trap,
+                                        treasure_match: Some(TreasureMatch::SameMap),
+                                        treasure_data_map_id: Some(tb_map_id),
+                                    },
+                                ));
+                            }
+                        }
+                    }
                 }
+
+                // Actor-only treasure boxes (absent from `treasure_box`, carrying `actor_item_id`).
+                let mut actor_stmt = conn
+                    .prepare_cached(sql::ITEM_SOURCE_ACTOR_ONLY_TREASURE_BOXES)
+                    .map_err(|err| DbError::sqlite("准备查询 Actor 自带道具宝箱来源", err))?;
+                let mut actor_rows = actor_stmt
+                    .query([item_id])
+                    .map_err(|err| DbError::sqlite("查询 Actor 自带道具宝箱来源", err))?;
+                while let Some(row) = actor_rows
+                    .next()
+                    .map_err(|err| DbError::sqlite("读取 Actor 自带道具宝箱行", err))?
+                {
+                    let lo_id: i64 = row
+                        .get(0)
+                        .map_err(|err| DbError::sqlite("读取 level_object.id", err))?;
+                    let map_id_opt: Option<i64> = row
+                        .get(1)
+                        .map_err(|err| DbError::sqlite("读取 level_object.map_id", err))?;
+                    let Some(map_id) = map_id_opt else {
+                        continue;
+                    };
+                    let map_name_zh: Option<String> = row
+                        .get(2)
+                        .map_err(|err| DbError::sqlite("读取 map.name_zh", err))?;
+                    let box_id: i64 = row
+                        .get::<_, Option<i64>>(3)
+                        .map_err(|err| DbError::sqlite("读取 level_object.treasure_id", err))?
+                        .unwrap_or(-1);
+                    let count: i64 = row
+                        .get::<_, Option<i64>>(4)
+                        .map_err(|err| DbError::sqlite("读取 level_object.actor_item_num", err))?
+                        .unwrap_or(1);
+                    let raw_doc: String = row
+                        .get(5)
+                        .map_err(|err| DbError::sqlite("读取 level_object.doc", err))?;
+                    let obj: LevelObject = decode_doc("level_object", lo_id, &raw_doc)?;
+                    let is_trap = match &obj.data {
+                        LevelObjectData::TreasureBox(tb) => tb.is_trap.unwrap_or(false),
+                        _ => false,
+                    };
+
+                    treasure_sources.push((
+                        map_id,
+                        box_id,
+                        None,
+                        ItemSource::TreasureBox {
+                            map_id,
+                            map_name_zh,
+                            box_id,
+                            count,
+                            is_trap,
+                            treasure_match: Some(TreasureMatch::ActorOnly),
+                            treasure_data_map_id: None,
+                        },
+                    ));
+                }
+
+                treasure_sources.sort_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                });
+                sources.extend(treasure_sources.into_iter().map(|(_, _, _, src)| src));
             }
 
             // 2. Shops

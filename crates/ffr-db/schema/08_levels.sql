@@ -7,6 +7,7 @@ CREATE TABLE level (
     raw_name TEXT NOT NULL,
     path TEXT NOT NULL UNIQUE,
     package_path TEXT NOT NULL,
+    package_path_raw TEXT,
     sublevel_type TEXT NOT NULL,
     persistent_level TEXT,
     map_id INTEGER,
@@ -56,6 +57,17 @@ CREATE TABLE level_object (
     actor_id INTEGER,
     unique_id INTEGER,
     ref_id TEXT,
+    ref_id_raw TEXT,
+    treasure_map_id INTEGER,
+    treasure_id INTEGER,
+    treasure_data_map_id INTEGER,
+    treasure_match TEXT CHECK (
+        treasure_match IS NULL
+        OR treasure_match IN ('direct', 'same_map', 'actor_only', 'missing')
+    ),
+    actor_item_id INTEGER,
+    actor_item_num INTEGER,
+    actor_money INTEGER,
     visible_condition TEXT,
     x REAL,
     y REAL,

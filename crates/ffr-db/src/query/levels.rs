@@ -100,6 +100,63 @@ pub struct ShopLocationEntry {
     pub location: Option<Vec3>,
 }
 
+/// Resolution source of a placed treasure box stored in `level_object.treasure_match`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreasureMatch {
+    /// Matched `treasure_box(map_id, id)` directly via `(treasure_map_id, treasure_id)`.
+    Direct,
+    /// Matched `treasure_box(map_id, id)` via `map.same_map_id` fallback (inferred from static
+    /// data, not yet verified in-game).
+    SameMap,
+    /// Not found in `treasure_box`, resolved from the actor's `actor_item_id` / `actor_money`.
+    ActorOnly,
+    /// Neither `treasure_box` nor actor reward data exists.
+    Missing,
+}
+
+impl TreasureMatch {
+    /// Canonical SQLite string stored in `level_object.treasure_match`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::SameMap => "same_map",
+            Self::ActorOnly => "actor_only",
+            Self::Missing => "missing",
+        }
+    }
+
+    /// Parse a stored `level_object.treasure_match` value.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "direct" => Some(Self::Direct),
+            "same_map" => Some(Self::SameMap),
+            "actor_only" => Some(Self::ActorOnly),
+            "missing" => Some(Self::Missing),
+            _ => None,
+        }
+    }
+}
+
+/// One placed treasure box matched for an item by [`GameDb::treasure_box_objects_for_item`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreasureBoxObject {
+    /// How this placement was matched (`direct`, `same_map`, or `actor_only`).
+    pub treasure_match: TreasureMatch,
+    /// Actual `treasure_box.map_id` matched (`Some` for `direct`/`same_map`, `None` for
+    /// `actor_only`).
+    pub treasure_data_map_id: Option<i64>,
+    /// Resolved item quantity (`treasure_box.item_num` for `direct`/`same_map`,
+    /// `actor_item_num` verbatim for `actor_only`).
+    pub item_num: Option<i64>,
+    /// Whether the chest is a trap (`treasure_box.is_trap` for `direct`/`same_map`,
+    /// actor's `is_trap` for `actor_only`).
+    pub is_trap: Option<bool>,
+    /// Underlying classified [`LevelObject`] (`kind == LevelObjectKind::TreasureBox`).
+    pub object: LevelObject,
+}
+
 /// Exposed SQL statements used by `08_levels` queries so integration tests can verify their exact
 /// query plans with `assert_db_uses_index`.
 pub mod sql {
@@ -275,10 +332,24 @@ pub mod sql {
     pub const MAP_UNIT_NAMES_BY_ID: &str = "SELECT name, name_zh FROM map_unit WHERE id = ?1";
 
     pub const TREASURE_BOX_OBJECTS_BY_ITEM: &str = "\
-        SELECT id, doc \
-        FROM level_object \
-        WHERE kind = 'treasure_box' AND ref_id = ?1 \
-        ORDER BY map_id, id";
+        SELECT \
+            lo.id, lo.map_id, lo.treasure_match, lo.treasure_data_map_id, \
+            tb.item_num, tb.is_trap, lo.doc \
+        FROM treasure_box tb \
+        JOIN level_object lo \
+            ON lo.treasure_data_map_id = tb.map_id AND lo.treasure_id = tb.id \
+        WHERE tb.item_id = ?1 \
+          AND lo.kind = 'treasure_box' \
+          AND lo.treasure_match IN ('direct', 'same_map') \
+        UNION ALL \
+        SELECT \
+            lo.id, lo.map_id, lo.treasure_match, lo.treasure_data_map_id, \
+            lo.actor_item_num, NULL, lo.doc \
+        FROM level_object lo \
+        WHERE lo.actor_item_id = ?1 \
+          AND lo.kind = 'treasure_box' \
+          AND lo.treasure_match = 'actor_only' \
+        ORDER BY 2, 1";
 }
 
 impl GameDb {
@@ -813,17 +884,66 @@ impl GameDb {
         })
     }
 
-    /// Return all placed treasure-box [`LevelObject`]s whose static item reference matches
-    /// `item_id`, indexed by `idx_level_object_kind_ref`.
-    pub fn treasure_box_objects_for_item(&self, item_id: i64) -> Result<Vec<LevelObject>> {
-        let ref_key = item_id.to_string();
+    /// Return all placed treasure-box [`TreasureBoxObject`]s containing `item_id` across all three
+    /// sources: `direct` and `same_map` (joined to `treasure_box` via
+    /// `(treasure_data_map_id, treasure_id)`), and `actor_only` (indexed by `actor_item_id`).
+    pub fn treasure_box_objects_for_item(&self, item_id: i64) -> Result<Vec<TreasureBoxObject>> {
         self.with_conn(|conn| {
-            query_docs(
-                conn,
-                "level_object",
-                sql::TREASURE_BOX_OBJECTS_BY_ITEM,
-                [ref_key.as_str()],
-            )
+            let mut stmt = conn
+                .prepare_cached(sql::TREASURE_BOX_OBJECTS_BY_ITEM)
+                .map_err(|err| DbError::sqlite("准备按道具查询关卡宝箱对象", err))?;
+            let mut rows = stmt.query([item_id]).map_err(|err| {
+                DbError::sqlite(format!("按道具 {item_id} 查询关卡宝箱对象"), err)
+            })?;
+
+            let mut out = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .map_err(|err| DbError::sqlite("读取关卡宝箱对象查询行", err))?
+            {
+                let lo_id: i64 = row
+                    .get(0)
+                    .map_err(|err| DbError::sqlite("读取 level_object.id", err))?;
+                let match_raw: String = row
+                    .get(2)
+                    .map_err(|err| DbError::sqlite("读取 level_object.treasure_match", err))?;
+                let treasure_match = TreasureMatch::parse(&match_raw).ok_or_else(|| {
+                    DbError::sqlite(
+                        format!("无法识别的 level_object.treasure_match：{match_raw}"),
+                        rusqlite::Error::InvalidQuery,
+                    )
+                })?;
+                let treasure_data_map_id: Option<i64> = row.get(3).map_err(|err| {
+                    DbError::sqlite("读取 level_object.treasure_data_map_id", err)
+                })?;
+                let item_num: Option<i64> = row
+                    .get(4)
+                    .map_err(|err| DbError::sqlite("读取宝箱道具数量", err))?;
+                let is_trap_col: Option<i64> = row
+                    .get(5)
+                    .map_err(|err| DbError::sqlite("读取宝箱陷阱标记", err))?;
+                let raw_doc: String = row
+                    .get(6)
+                    .map_err(|err| DbError::sqlite("读取 level_object.doc", err))?;
+
+                let object: LevelObject = decode_doc("level_object", lo_id, &raw_doc)?;
+                let is_trap = match is_trap_col {
+                    Some(v) => Some(v != 0),
+                    None => match &object.data {
+                        LevelObjectData::TreasureBox(tb) => tb.is_trap,
+                        _ => None,
+                    },
+                };
+
+                out.push(TreasureBoxObject {
+                    treasure_match,
+                    treasure_data_map_id,
+                    item_num,
+                    is_trap,
+                    object,
+                });
+            }
+            Ok(out)
         })
     }
 }

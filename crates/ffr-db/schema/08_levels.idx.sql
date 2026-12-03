@@ -12,6 +12,10 @@ CREATE INDEX idx_actor_class ON actor(class);
 
 CREATE INDEX idx_level_object_map_kind ON level_object(map_id, kind);
 CREATE INDEX idx_level_object_kind_ref ON level_object(kind, ref_id);
+CREATE INDEX idx_level_object_treasure ON level_object(treasure_map_id, treasure_id);
+CREATE INDEX idx_level_object_treasure_data ON level_object(treasure_data_map_id, treasure_id);
+CREATE INDEX idx_level_object_treasure_match ON level_object(treasure_match) WHERE treasure_match IS NOT NULL;
+CREATE INDEX idx_level_object_actor_item ON level_object(actor_item_id);
 CREATE INDEX idx_level_object_map_unique ON level_object(map_id, unique_id);
 CREATE INDEX idx_level_object_actor_kind ON level_object(actor_id, kind);
 CREATE INDEX idx_level_object_level_id ON level_object(level_id);
