@@ -442,11 +442,12 @@ fn case_insensitive_asset_refs_and_ambiguous_package_case_are_deterministic() {
         let refs = db.asset_refs(caller_pkg).expect("outgoing refs");
         assert_eq!(refs.len(), 2);
 
-        // Case-mismatched ref resolves `to_asset_id` while preserving raw `to_package` verbatim.
+        // Case-mismatched ref resolves `to_asset_id`, canonicalizes `to_package` to
+        // `asset.package_name`, and preserves original casing in `asset_ref.to_package_raw`.
         let summon_ref = refs
             .iter()
-            .find(|r| r.to_package == "/Game/Sequencer/Battle/summon/SEQ_Demo")
-            .expect("raw to_package casing preserved");
+            .find(|r| r.to_package == target_pkg)
+            .expect("canonical to_package stored");
         assert!(summon_ref.to_asset_id.is_some());
         assert_eq!(summon_ref.to_path.as_deref(), Some(target_path));
 
@@ -459,10 +460,45 @@ fn case_insensitive_asset_refs_and_ambiguous_package_case_are_deterministic() {
         // original package name (`/Game/Case/DupPkg` < `/Game/Case/duppkg`).
         let dup_ref = refs
             .iter()
-            .find(|r| r.to_package == "/Game/Case/DUPPKG")
-            .expect("ambiguous ref preserved");
+            .find(|r| r.to_package == dup_upper_pkg)
+            .expect("ambiguous ref canonicalized to chosen package");
         assert!(dup_ref.to_asset_id.is_some());
         assert_eq!(dup_ref.to_path.as_deref(), Some(dup_upper_path));
+
+        // Verify `_raw` column records original casing and exact `=` join hits `asset.package_name`.
+        let raw_rows: Vec<(String, Option<String>, String)> = db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT r.to_package, r.to_package_raw, a.package_name \
+                         FROM asset_ref r \
+                         JOIN asset a ON a.package_name = r.to_package \
+                         ORDER BY r.to_package",
+                    )
+                    .expect("prepare exact join");
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .expect("query exact join")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("collect exact join");
+                Ok(rows)
+            })
+            .expect("verify asset_ref exact join");
+        assert_eq!(
+            raw_rows,
+            vec![
+                (
+                    dup_upper_pkg.to_owned(),
+                    Some("/Game/Case/DUPPKG".to_owned()),
+                    dup_upper_pkg.to_owned(),
+                ),
+                (
+                    target_pkg.to_owned(),
+                    Some("/Game/Sequencer/Battle/summon/SEQ_Demo".to_owned()),
+                    target_pkg.to_owned(),
+                ),
+            ]
+        );
 
         // No `dangling_asset_ref` issue; exactly one `ambiguous_package_case` issue.
         let issues = db.build_issues().expect("build issues");

@@ -12,7 +12,7 @@ use crate::error::{DbError, Result};
 /// `PRAGMA user_version`.
 ///
 /// Increment whenever any table or index schema changes in an incompatible way.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Fixed SQLite page size (bytes) applied before creating any tables for reproducible builds.
 pub const DB_PAGE_SIZE: u32 = 4096;
@@ -74,6 +74,16 @@ impl LangCol {
             Self::Ja => "ja",
             Self::En => "en",
             Self::Zh => "zh",
+        }
+    }
+
+    /// Prefixed name column stored on object tables and their external-content FTS5 tables
+    /// (`unit_fts`, `skill_fts`, `map_fts`, `item_fts`).
+    pub(crate) const fn name_column(self) -> &'static str {
+        match self {
+            Self::Ja => "name_ja",
+            Self::En => "name_en",
+            Self::Zh => "name_zh",
         }
     }
 }
@@ -150,6 +160,11 @@ pub const SCHEMA_PARTS: &[SchemaPart] = &[
         name: "11_links",
         tables_sql: include_str!("../schema/11_links.sql"),
         indexes_sql: include_str!("../schema/11_links.idx.sql"),
+    },
+    SchemaPart {
+        name: "12_events",
+        tables_sql: include_str!("../schema/12_events.sql"),
+        indexes_sql: include_str!("../schema/12_events.idx.sql"),
     },
 ];
 

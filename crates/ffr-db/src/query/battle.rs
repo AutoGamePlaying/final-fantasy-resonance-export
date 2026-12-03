@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::GameDb;
 use crate::error::{DbError, Result};
 use crate::query::text::{
-    UntranslatedField, fts_column_phrase, like_pattern, query_untranslated_single_key,
+    UntranslatedField, fts_name_column_phrase, like_pattern, query_untranslated_single_key,
 };
 use crate::record;
 use crate::schema::LangCol;
@@ -104,34 +104,40 @@ pub(crate) const SQL_MISSING_ENEMY_CHAPTER_ISSUE: &str = "SELECT 1 FROM build_is
      WHERE stage = 'battle' AND kind = 'missing_optional_table' AND subject = 'enemy_chapter' \
      LIMIT 1";
 pub(crate) const SQL_UNITS_CONTAINS_FTS_JA: &str = "SELECT u.id, u.doc \
-     FROM unit_name_fts \
-     JOIN unit u ON u.id = unit_name_fts.rowid \
-     WHERE unit_name_fts MATCH ?1 AND u.name_ja != ?2 \
+     FROM unit_fts \
+     JOIN unit u ON u.id = unit_fts.rowid \
+     WHERE unit_fts MATCH ?1 AND u.name_ja != ?2 \
      ORDER BY u.id";
 pub(crate) const SQL_UNITS_CONTAINS_FTS_EN: &str = "SELECT u.id, u.doc \
-     FROM unit_name_fts \
-     JOIN unit u ON u.id = unit_name_fts.rowid \
-     WHERE unit_name_fts MATCH ?1 AND u.name_en != ?2 \
+     FROM unit_fts \
+     JOIN unit u ON u.id = unit_fts.rowid \
+     WHERE unit_fts MATCH ?1 AND u.name_en != ?2 \
      ORDER BY u.id";
 pub(crate) const SQL_UNITS_CONTAINS_FTS_ZH: &str = "SELECT u.id, u.doc \
-     FROM unit_name_fts \
-     JOIN unit u ON u.id = unit_name_fts.rowid \
-     WHERE unit_name_fts MATCH ?1 AND u.name_zh != ?2 \
+     FROM unit_fts \
+     JOIN unit u ON u.id = unit_fts.rowid \
+     WHERE unit_fts MATCH ?1 AND u.name_zh != ?2 \
      ORDER BY u.id";
 pub(crate) const SQL_UNITS_CONTAINS_LIKE_JA: &str = "SELECT u.id, u.doc \
-     FROM unit_name n INDEXED BY idx_unit_name_col_ja \
-     JOIN unit u ON u.id = n.unit_id \
-     WHERE n.ja IS NOT NULL AND n.ja LIKE ?1 ESCAPE '\\' AND n.ja != ?2 \
+     FROM unit u \
+     WHERE u.id IN ( \
+         SELECT id FROM unit INDEXED BY idx_unit_name_ja \
+         WHERE name_ja IS NOT NULL AND name_ja LIKE ?1 ESCAPE '\\' AND name_ja != ?2 \
+     ) \
      ORDER BY u.id";
 pub(crate) const SQL_UNITS_CONTAINS_LIKE_EN: &str = "SELECT u.id, u.doc \
-     FROM unit_name n INDEXED BY idx_unit_name_col_en \
-     JOIN unit u ON u.id = n.unit_id \
-     WHERE n.en IS NOT NULL AND n.en LIKE ?1 ESCAPE '\\' AND n.en != ?2 \
+     FROM unit u \
+     WHERE u.id IN ( \
+         SELECT id FROM unit INDEXED BY idx_unit_name_en \
+         WHERE name_en IS NOT NULL AND name_en LIKE ?1 ESCAPE '\\' AND name_en != ?2 \
+     ) \
      ORDER BY u.id";
 pub(crate) const SQL_UNITS_CONTAINS_LIKE_ZH: &str = "SELECT u.id, u.doc \
-     FROM unit_name n INDEXED BY idx_unit_name_col_zh \
-     JOIN unit u ON u.id = n.unit_id \
-     WHERE n.zh IS NOT NULL AND n.zh LIKE ?1 ESCAPE '\\' AND n.zh != ?2 \
+     FROM unit u \
+     WHERE u.id IN ( \
+         SELECT id FROM unit INDEXED BY idx_unit_name_zh \
+         WHERE name_zh IS NOT NULL AND name_zh LIKE ?1 ESCAPE '\\' AND name_zh != ?2 \
+     ) \
      ORDER BY u.id";
 pub(crate) const SQL_ENEMY_PROFILE: &str = "SELECT u.doc, a.doc \
      FROM unit u \
@@ -145,34 +151,40 @@ pub(crate) const SQL_SKILLS_EXACT_EN: &str =
 pub(crate) const SQL_SKILLS_EXACT_ZH: &str =
     "SELECT id, doc FROM skill WHERE name_zh = ?1 ORDER BY id";
 pub(crate) const SQL_SKILLS_CONTAINS_FTS_JA: &str = "SELECT s.id, s.doc \
-     FROM skill_name_fts \
-     JOIN skill s ON s.id = skill_name_fts.rowid \
-     WHERE skill_name_fts MATCH ?1 AND s.name_ja != ?2 \
+     FROM skill_fts \
+     JOIN skill s ON s.id = skill_fts.rowid \
+     WHERE skill_fts MATCH ?1 AND s.name_ja != ?2 \
      ORDER BY s.id";
 pub(crate) const SQL_SKILLS_CONTAINS_FTS_EN: &str = "SELECT s.id, s.doc \
-     FROM skill_name_fts \
-     JOIN skill s ON s.id = skill_name_fts.rowid \
-     WHERE skill_name_fts MATCH ?1 AND s.name_en != ?2 \
+     FROM skill_fts \
+     JOIN skill s ON s.id = skill_fts.rowid \
+     WHERE skill_fts MATCH ?1 AND s.name_en != ?2 \
      ORDER BY s.id";
 pub(crate) const SQL_SKILLS_CONTAINS_FTS_ZH: &str = "SELECT s.id, s.doc \
-     FROM skill_name_fts \
-     JOIN skill s ON s.id = skill_name_fts.rowid \
-     WHERE skill_name_fts MATCH ?1 AND s.name_zh != ?2 \
+     FROM skill_fts \
+     JOIN skill s ON s.id = skill_fts.rowid \
+     WHERE skill_fts MATCH ?1 AND s.name_zh != ?2 \
      ORDER BY s.id";
 pub(crate) const SQL_SKILLS_CONTAINS_LIKE_JA: &str = "SELECT s.id, s.doc \
-     FROM skill_name n INDEXED BY idx_skill_name_col_ja \
-     JOIN skill s ON s.id = n.skill_id \
-     WHERE n.ja IS NOT NULL AND n.ja LIKE ?1 ESCAPE '\\' AND n.ja != ?2 \
+     FROM skill s \
+     WHERE s.id IN ( \
+         SELECT id FROM skill INDEXED BY idx_skill_name_ja \
+         WHERE name_ja IS NOT NULL AND name_ja LIKE ?1 ESCAPE '\\' AND name_ja != ?2 \
+     ) \
      ORDER BY s.id";
 pub(crate) const SQL_SKILLS_CONTAINS_LIKE_EN: &str = "SELECT s.id, s.doc \
-     FROM skill_name n INDEXED BY idx_skill_name_col_en \
-     JOIN skill s ON s.id = n.skill_id \
-     WHERE n.en IS NOT NULL AND n.en LIKE ?1 ESCAPE '\\' AND n.en != ?2 \
+     FROM skill s \
+     WHERE s.id IN ( \
+         SELECT id FROM skill INDEXED BY idx_skill_name_en \
+         WHERE name_en IS NOT NULL AND name_en LIKE ?1 ESCAPE '\\' AND name_en != ?2 \
+     ) \
      ORDER BY s.id";
 pub(crate) const SQL_SKILLS_CONTAINS_LIKE_ZH: &str = "SELECT s.id, s.doc \
-     FROM skill_name n INDEXED BY idx_skill_name_col_zh \
-     JOIN skill s ON s.id = n.skill_id \
-     WHERE n.zh IS NOT NULL AND n.zh LIKE ?1 ESCAPE '\\' AND n.zh != ?2 \
+     FROM skill s \
+     WHERE s.id IN ( \
+         SELECT id FROM skill INDEXED BY idx_skill_name_zh \
+         WHERE name_zh IS NOT NULL AND name_zh LIKE ?1 ESCAPE '\\' AND name_zh != ?2 \
+     ) \
      ORDER BY s.id";
 pub(crate) const SQL_SKILLS_OF_UNIT: &str = "SELECT us.unit_id, us.skill_id, us.source, us.level, s.doc \
      FROM unit_skill us \
@@ -602,9 +614,15 @@ impl GameDb {
         self.with_conn(|conn| query_encounters(conn, SQL_ENCOUNTERS_FOR_GROUP, [group_id]))
     }
 
-    /// Return all encounter pool entries belonging to `pool_path` (for example
-    /// `"Encount/01Gra/DT_01Gra_40_01_Encount"`).
+    /// Return all encounter pool entries belonging to `pool_path` (either full
+    /// `"/Game/Datatable/Encount/..."` or relative `"Encount/..."`).
     pub fn encounters_in_pool(&self, pool_path: &str) -> Result<Vec<EncounterEntry>> {
+        let normalized = if pool_path.is_empty() || pool_path.starts_with('/') {
+            std::borrow::Cow::Borrowed(pool_path)
+        } else {
+            std::borrow::Cow::Owned(format!("/Game/Datatable/{pool_path}"))
+        };
+        let pool_path = normalized.as_ref();
         self.with_conn(|conn| query_encounters(conn, SQL_ENCOUNTERS_IN_POOL, [pool_path]))
     }
 
@@ -906,7 +924,7 @@ where
     // 2. Substring matches via 3-column FTS5 trigram (>= 3 chars) or partial covering index
     //    LIKE (< 3 chars), ordered by ID and deduplicated against exact hits.
     let contains_rows = if query.chars().count() >= 3 {
-        let match_query = fts_column_phrase(col, query);
+        let match_query = fts_name_column_phrase(col, query);
         let mut stmt = conn
             .prepare_cached(sql_contains_fts)
             .map_err(|err| DbError::sqlite(format!("准备按 FTS 子串查询 {table}"), err))?;
@@ -1129,12 +1147,10 @@ mod tests {
         let db = test_db.db();
         let battle_tables = &[
             "unit",
-            "unit_name",
-            "unit_name_fts",
+            "unit_fts",
             "unit_resistance",
             "skill",
-            "skill_name",
-            "skill_name_fts",
+            "skill_fts",
             "unit_skill",
             "command_skill",
             "battle_group",
@@ -1152,19 +1168,19 @@ mod tests {
         assert_db_uses_index(
             db,
             SQL_UNITS_CONTAINS_FTS_JA,
-            ["ja : \"テスト\"", "テスト"],
+            ["name_ja : \"テスト\"", "テスト"],
             battle_tables,
         );
         assert_db_uses_index(
             db,
             SQL_UNITS_CONTAINS_FTS_EN,
-            ["en : \"guardian\"", "guardian"],
+            ["name_en : \"guardian\"", "guardian"],
             battle_tables,
         );
         assert_db_uses_index(
             db,
             SQL_UNITS_CONTAINS_FTS_ZH,
-            ["zh : \"霜翼试\"", "霜翼试"],
+            ["name_zh : \"霜翼试\"", "霜翼试"],
             battle_tables,
         );
         assert_db_uses_index(
@@ -1193,19 +1209,19 @@ mod tests {
         assert_db_uses_index(
             db,
             SQL_SKILLS_CONTAINS_FTS_JA,
-            ["ja : \"テスト\"", "テスト"],
+            ["name_ja : \"テスト\"", "テスト"],
             battle_tables,
         );
         assert_db_uses_index(
             db,
             SQL_SKILLS_CONTAINS_FTS_EN,
-            ["en : \"Ice\"", "Ice"],
+            ["name_en : \"Ice\"", "Ice"],
             battle_tables,
         );
         assert_db_uses_index(
             db,
             SQL_SKILLS_CONTAINS_FTS_ZH,
-            ["zh : \"试作冰\"", "试作冰"],
+            ["name_zh : \"试作冰\"", "试作冰"],
             battle_tables,
         );
         assert_db_uses_index(

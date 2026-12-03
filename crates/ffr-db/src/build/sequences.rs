@@ -80,7 +80,7 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
                 continue;
             }
         };
-        let parsed = match parse_level_sequence_document(&path_hint, &value) {
+        let mut parsed = match parse_level_sequence_document(&path_hint, &value) {
             Ok(Some(parsed)) => parsed,
             Ok(None) => {
                 skipped_non_seq += 1;
@@ -93,6 +93,9 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
             }
         };
 
+        if let Some(canon) = ctx.canonical_asset_package(&parsed.sequence.path) {
+            parsed.sequence.path = canon.to_owned();
+        }
         let seq_path = &parsed.sequence.path;
         if !seen_paths.insert(seq_path.clone()) {
             ctx.record_issue(

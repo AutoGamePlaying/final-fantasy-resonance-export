@@ -77,7 +77,7 @@ pub struct MapUnit {
     pub name_zh: Option<String>,
     /// Primary SpriteStudio6 project asset path (`animationAssetList[0].Ss6Project`), if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub primary_asset: Option<String>,
+    pub primary_asset_path: Option<String>,
     #[serde(default)]
     pub animations: Vec<MapUnitAnimationAsset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,7 +98,8 @@ pub struct ResolvedTalkLine {
     pub ord: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub talk_id: Option<i64>,
-    pub speaker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
     pub emotion: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_ns: Option<String>,
@@ -201,9 +202,9 @@ pub struct ClassChainNode {
     pub name: String,
     pub short_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ue_class_id: Option<String>,
+    pub ue_class_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blueprint_id: Option<String>,
+    pub blueprint_path: Option<String>,
 }
 
 /// Unified class information returned by [`GameDb::class_info`], combining reflected `ue_class`,
@@ -214,9 +215,9 @@ pub struct ClassInfo {
     pub query: String,
     pub normalized: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ue_class_id: Option<String>,
+    pub ue_class_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blueprint_id: Option<String>,
+    pub blueprint_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ue_class: Option<UeClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,7 +275,7 @@ pub mod sql {
     pub const TALK_EVENTS_WITH_BATTLE: &str = "\
         SELECT id, doc \
         FROM talk_event \
-        WHERE encount_group_id >= 0 \
+        WHERE encount_group_id IS NOT NULL \
         ORDER BY encount_group_id, id";
 
     pub const MAP_UNIT_BY_ID: &str = "SELECT doc FROM map_unit WHERE id = ?1";
@@ -327,12 +328,12 @@ pub mod sql {
         ORDER BY lo.map_id, lo.id";
 
     pub const CLASS_REF_BY_RAW: &str = "\
-        SELECT normalized, ue_class_id, blueprint_id \
+        SELECT normalized, ue_class_path, blueprint_path \
         FROM class_ref \
         WHERE raw_name = ?1";
 
     pub const CLASS_REF_BY_NORMALIZED: &str = "\
-        SELECT normalized, ue_class_id, blueprint_id \
+        SELECT normalized, ue_class_path, blueprint_path \
         FROM class_ref \
         WHERE normalized = ?1 \
         ORDER BY raw_name \
@@ -483,7 +484,7 @@ impl GameDb {
         })
     }
 
-    /// Return all [`TalkEvent`]s that trigger a battle (`encount_group_id >= 0`), ordered by
+    /// Return all [`TalkEvent`]s that trigger a battle (`encount_group_id IS NOT NULL`), ordered by
     /// `(encount_group_id, id)`.
     pub fn talk_events_with_battle(&self) -> Result<Vec<TalkEvent>> {
         self.with_conn(|conn| query_docs(conn, "talk_event", sql::TALK_EVENTS_WITH_BATTLE, []))
@@ -773,18 +774,18 @@ impl GameDb {
 
         self.with_conn(|conn| {
             let mut normalized = cleaned.clone();
-            let mut ue_class_id: Option<String> = None;
-            let mut blueprint_id: Option<String> = None;
+            let mut ue_class_path: Option<String> = None;
+            let mut blueprint_path: Option<String> = None;
 
             // 1. Check pre-resolved `class_ref` by raw name or cleaned normalized name.
             if let Some((norm, uc, bp)) = lookup_class_ref(conn, trimmed, &cleaned)? {
                 normalized = norm;
-                ue_class_id = uc;
-                blueprint_id = bp;
+                ue_class_path = uc;
+                blueprint_path = bp;
             }
 
             // 2. Load or directly resolve `ue_class` and `blueprint` via indexed queries.
-            let mut ue_class = match &ue_class_id {
+            let mut ue_class = match &ue_class_path {
                 Some(path) => query_doc_opt::<UeClass, _>(
                     conn,
                     "ue_class",
@@ -794,7 +795,7 @@ impl GameDb {
                 )?,
                 None => resolve_ue_class_direct(conn, &cleaned)?,
             };
-            let mut blueprint = match &blueprint_id {
+            let mut blueprint = match &blueprint_path {
                 Some(path) => query_doc_opt::<Blueprint, _>(
                     conn,
                     "blueprint",
@@ -832,11 +833,11 @@ impl GameDb {
             }
 
             if let Some(uc) = &ue_class {
-                ue_class_id = Some(uc.path.clone());
+                ue_class_path = Some(uc.path.clone());
                 normalized = uc.path.clone();
             }
             if let Some(bp) = &blueprint {
-                blueprint_id = Some(bp.path.clone());
+                blueprint_path = Some(bp.path.clone());
                 if ue_class.is_none() {
                     normalized = format!("{}.{}", bp.path, bp.class_name);
                 }
@@ -844,8 +845,8 @@ impl GameDb {
 
             if ue_class.is_none()
                 && blueprint.is_none()
-                && ue_class_id.is_none()
-                && blueprint_id.is_none()
+                && ue_class_path.is_none()
+                && blueprint_path.is_none()
             {
                 return Ok(None);
             }
@@ -856,8 +857,8 @@ impl GameDb {
             Ok(Some(ClassInfo {
                 query: trimmed.to_owned(),
                 normalized,
-                ue_class_id,
-                blueprint_id,
+                ue_class_path,
+                blueprint_path,
                 ue_class,
                 blueprint,
                 parent_chain,
@@ -950,7 +951,7 @@ fn collect_resolved_talk_lines(
         let talk_id: Option<i64> = row
             .get(3)
             .map_err(|err| DbError::sqlite("读取 talk_line.talk_id", err))?;
-        let speaker: String = row
+        let speaker: Option<String> = row
             .get(4)
             .map_err(|err| DbError::sqlite("读取 talk_line.speaker", err))?;
         let emotion: String = row
@@ -1181,20 +1182,20 @@ fn build_unified_parent_chain(
             (Some(uc), Some(bp)) => ClassChainNode {
                 name: uc.path.clone(),
                 short_name: uc.short_name.clone(),
-                ue_class_id: Some(uc.path.clone()),
-                blueprint_id: Some(bp.path.clone()),
+                ue_class_path: Some(uc.path.clone()),
+                blueprint_path: Some(bp.path.clone()),
             },
             (Some(uc), None) => ClassChainNode {
                 name: uc.path.clone(),
                 short_name: uc.short_name.clone(),
-                ue_class_id: Some(uc.path.clone()),
-                blueprint_id: None,
+                ue_class_path: Some(uc.path.clone()),
+                blueprint_path: None,
             },
             (None, Some(bp)) => ClassChainNode {
                 name: format!("{}.{}", bp.path, bp.class_name),
                 short_name: bp.class_name.clone(),
-                ue_class_id: None,
-                blueprint_id: Some(bp.path.clone()),
+                ue_class_path: None,
+                blueprint_path: Some(bp.path.clone()),
             },
             (None, None) => break,
         };
@@ -1233,8 +1234,8 @@ fn build_unified_parent_chain(
                             chain.push(ClassChainNode {
                                 name: sup_path.to_owned(),
                                 short_name: extract_short_class_name(sup_path).to_owned(),
-                                ue_class_id: None,
-                                blueprint_id: None,
+                                ue_class_path: None,
+                                blueprint_path: None,
                             });
                         }
                         break;
@@ -1303,8 +1304,8 @@ fn build_unified_parent_chain(
                         chain.push(ClassChainNode {
                             name: leaf_name,
                             short_name: parent_class.to_owned(),
-                            ue_class_id: None,
-                            blueprint_id: None,
+                            ue_class_path: None,
+                            blueprint_path: None,
                         });
                     }
                 }

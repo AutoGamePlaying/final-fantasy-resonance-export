@@ -31,10 +31,10 @@ CREATE INDEX idx_blueprint_kind
     ON blueprint (kind, path);
 
 CREATE INDEX idx_blueprint_component_class
-    ON blueprint_component (class, blueprint_id);
+    ON blueprint_component (class, blueprint_path);
 
 CREATE INDEX idx_widget_node_blueprint_ord
-    ON widget_node (blueprint_id, ord, name);
+    ON widget_node (blueprint_path, ord, name);
 
 CREATE INDEX idx_widget_node_class
-    ON widget_node (class, blueprint_id);
+    ON widget_node (class, blueprint_path);

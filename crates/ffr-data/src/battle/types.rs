@@ -795,7 +795,8 @@ pub struct UnitAiProfile {
     pub id: i64,
     pub fight_skill_id: i64,
     pub chase_skill_id: i64,
-    pub ai_id: i64,
+    /// AI profile ID (`None` when `-1`).
+    pub ai_id: Option<i64>,
     pub counter_skill_ids: Vec<i64>,
     pub silence_fight_id: i64,
     /// Dangerous/telegraphed high-risk skills (interruptible by Break).
@@ -836,7 +837,8 @@ pub struct BattleGroup {
     pub ap: i64,
     pub bgm_cue_name: String,
     pub preemptive_relation: String,
-    pub battle_event_id: i64,
+    /// Battle event ID (`None` when `-1`).
+    pub battle_event_id: Option<i64>,
     pub battle_finish_event_id: String,
     pub battle_finish_escape_event_id: String,
     pub battle_finish_lose_event_id: String,

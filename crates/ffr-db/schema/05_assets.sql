@@ -27,6 +27,7 @@ CREATE TABLE asset_tag (
 CREATE TABLE asset_ref (
     from_asset_id INTEGER NOT NULL REFERENCES asset(id),
     to_package TEXT NOT NULL,
+    to_package_raw TEXT,
     to_asset_id INTEGER REFERENCES asset(id),
     kind TEXT NOT NULL CHECK (kind IN ('hard', 'soft', 'script')),
     PRIMARY KEY (from_asset_id, to_package, kind)

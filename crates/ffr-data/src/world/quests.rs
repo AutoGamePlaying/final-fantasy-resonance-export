@@ -91,8 +91,8 @@ pub struct QuestBoardReward {
 pub struct QuestBoardEntry {
     pub row_key: String,
     pub quest_type: String,
-    pub quest_board_id: i64,
-    pub quest_id: i64,
+    pub quest_board_id: Option<i64>,
+    pub quest_id: Option<i64>,
     pub title: FTextValue,
     pub description: FTextValue,
     pub map_name: FTextValue,
@@ -105,7 +105,7 @@ pub struct QuestBoardEntry {
 impl QuestBoardEntry {
     /// Returns `true` for placeholder rows (`QuestId < 0`, such as `NewRow`).
     pub fn is_placeholder(&self) -> bool {
-        self.quest_id < 0
+        self.quest_id.is_none()
     }
 }
 
@@ -305,8 +305,13 @@ pub fn parse_quest_board(table: &DataTable, source_label: &str) -> Result<Vec<Qu
         entries.push(QuestBoardEntry {
             row_key: row_key.clone(),
             quest_type: expect_string(row, "QuestType", source_label, &row_prefix)?,
-            quest_board_id: expect_i64(row, "QuestBoardID", source_label, &row_prefix)?,
-            quest_id: expect_i64(row, "QuestId", source_label, &row_prefix)?,
+            quest_board_id: non_negative_id(expect_i64(
+                row,
+                "QuestBoardID",
+                source_label,
+                &row_prefix,
+            )?),
+            quest_id: non_negative_id(expect_i64(row, "QuestId", source_label, &row_prefix)?),
             title: expect_ftext(row, "QuestName", source_label, &row_prefix)?,
             description: expect_ftext(row, "Description", source_label, &row_prefix)?,
             map_name: expect_ftext(row, "MapName", source_label, &row_prefix)?,

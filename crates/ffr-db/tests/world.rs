@@ -116,9 +116,9 @@ fn rebuild_world_data_from_db(db: &GameDb, reference: &WorldData) -> WorldData {
     let quest_board = reference
         .quest_board()
         .iter()
-        .filter(|e| !e.is_placeholder())
-        .map(|e| {
-            db.quest_board(e.quest_id)
+        .filter_map(|e| e.quest_id)
+        .map(|qid| {
+            db.quest_board(qid)
                 .expect("db.quest_board")
                 .expect("quest_board exists in db")
         })
@@ -723,8 +723,8 @@ fn every_world_query_uses_indexes_with_no_full_table_scans() {
         "flag_condition_term",
         "playable_unit",
         "item_drop",
-        "world_name",
-        "world_name_fts",
+        "map_fts",
+        "item_fts",
         "map_untranslated",
         "island_untranslated",
         "save_point_command_untranslated",
@@ -754,50 +754,53 @@ fn every_world_query_uses_indexes_with_no_full_table_scans() {
         &world_tables,
     );
 
-    // maps_by_name (3+ char FTS5 column filter, 1-2 char covering indexes, and exact en_lower)
+    // maps_by_name (3+ char FTS5 column filter, 1-2 char covering indexes, and exact COLLATE NOCASE)
     assert_db_uses_index(
         db,
-        "SELECT m.id, m.doc FROM world_name_fts \
-         JOIN world_name w ON w.id = world_name_fts.rowid \
-         JOIN map m ON m.id = w.entity_id \
-         WHERE world_name_fts MATCH ?1 \
-           AND w.entity_kind = 'map' \
+        "SELECT m.id, m.doc FROM map_fts \
+         JOIN map m ON m.id = map_fts.rowid \
+         WHERE map_fts MATCH ?1 \
          ORDER BY m.id",
-        ["zh : \"微光洞\""],
+        ["name_zh : \"微光洞\""],
         &world_tables,
     );
     assert_db_uses_index(
         db,
-        "SELECT m.id, m.doc FROM world_name w INDEXED BY idx_world_name_en_lower \
-         JOIN map m ON m.id = w.entity_id \
-         WHERE w.entity_kind = 'map' AND w.en_lower IS NOT NULL AND instr(w.en_lower, ?1) > 0 \
+        "SELECT m.id, m.doc FROM map m \
+         WHERE m.id IN ( \
+             SELECT id FROM map INDEXED BY idx_map_name_en_nocase \
+             WHERE name_en IS NOT NULL AND instr(lower(name_en), ?1) > 0 \
+         ) \
          ORDER BY m.id",
         ["ha"],
         &world_tables,
     );
     assert_db_uses_index(
         db,
-        "SELECT m.id, m.doc FROM world_name w \
-         JOIN map m ON m.id = w.entity_id \
-         WHERE w.entity_kind = 'map' AND w.en_lower = ?1 \
-         ORDER BY m.id",
+        "SELECT id, doc FROM map \
+         WHERE name_en = ?1 COLLATE NOCASE \
+         ORDER BY id",
         ["harbor town"],
         &world_tables,
     );
     assert_db_uses_index(
         db,
-        "SELECT m.id, m.doc FROM world_name w INDEXED BY idx_world_name_ja \
-         JOIN map m ON m.id = w.entity_id \
-         WHERE w.entity_kind = 'map' AND w.ja IS NOT NULL AND w.ja LIKE ?1 ESCAPE '\\' \
+        "SELECT m.id, m.doc FROM map m \
+         WHERE m.id IN ( \
+             SELECT id FROM map INDEXED BY idx_map_name_ja \
+             WHERE name_ja IS NOT NULL AND name_ja LIKE ?1 ESCAPE '\\' \
+         ) \
          ORDER BY m.id",
         ["%港%"],
         &world_tables,
     );
     assert_db_uses_index(
         db,
-        "SELECT m.id, m.doc FROM world_name w INDEXED BY idx_world_name_zh \
-         JOIN map m ON m.id = w.entity_id \
-         WHERE w.entity_kind = 'map' AND w.zh IS NOT NULL AND w.zh LIKE ?1 ESCAPE '\\' \
+        "SELECT m.id, m.doc FROM map m \
+         WHERE m.id IN ( \
+             SELECT id FROM map INDEXED BY idx_map_name_zh \
+             WHERE name_zh IS NOT NULL AND name_zh LIKE ?1 ESCAPE '\\' \
+         ) \
          ORDER BY m.id",
         ["%港镇%"],
         &world_tables,
@@ -880,51 +883,75 @@ fn every_world_query_uses_indexes_with_no_full_table_scans() {
     );
     assert_db_uses_index(
         db,
-        "SELECT i.id, i.doc FROM world_name_fts \
-         JOIN world_name w ON w.id = world_name_fts.rowid \
-         JOIN item i ON i.id = w.entity_id \
-         WHERE world_name_fts MATCH ?1 \
-           AND w.entity_kind = 'item' \
+        "SELECT i.id, i.doc FROM item_fts \
+         JOIN item i ON i.id = item_fts.rowid \
+         WHERE item_fts MATCH ?1 \
          ORDER BY i.id",
-        ["zh : \"玄铁大\""],
+        ["name_zh : \"玄铁大\""],
         &world_tables,
     );
     assert_db_uses_index(
         db,
-        "SELECT i.id, i.doc FROM world_name w INDEXED BY idx_world_name_en_lower \
-         JOIN item i ON i.id = w.entity_id \
-         WHERE w.entity_kind = 'item' AND w.en_lower IS NOT NULL AND instr(w.en_lower, ?1) > 0 \
+        "SELECT i.id, i.doc FROM item i \
+         WHERE i.id IN ( \
+             SELECT id FROM item INDEXED BY idx_item_name_en_nocase \
+             WHERE name_en IS NOT NULL AND instr(lower(name_en), ?1) > 0 \
+         ) \
          ORDER BY i.id",
         ["sw"],
         &world_tables,
     );
     assert_db_uses_index(
         db,
-        "SELECT i.id, i.doc FROM world_name w INDEXED BY idx_world_name_ja \
-         JOIN item i ON i.id = w.entity_id \
-         WHERE w.entity_kind = 'item' AND w.ja IS NOT NULL AND w.ja LIKE ?1 ESCAPE '\\' \
+        "SELECT id, doc FROM item \
+         WHERE name_en = ?1 COLLATE NOCASE \
+         ORDER BY id",
+        ["iron greatsword"],
+        &world_tables,
+    );
+    assert_db_uses_index(
+        db,
+        "SELECT i.id, i.doc FROM item i \
+         WHERE i.id IN ( \
+             SELECT id FROM item INDEXED BY idx_item_name_ja \
+             WHERE name_ja IS NOT NULL AND name_ja LIKE ?1 ESCAPE '\\' \
+         ) \
          ORDER BY i.id",
         ["%剣%"],
         &world_tables,
     );
     assert_db_uses_index(
         db,
-        "SELECT i.id, i.doc FROM world_name w INDEXED BY idx_world_name_zh \
-         JOIN item i ON i.id = w.entity_id \
-         WHERE w.entity_kind = 'item' AND w.zh IS NOT NULL AND w.zh LIKE ?1 ESCAPE '\\' \
+        "SELECT i.id, i.doc FROM item i \
+         WHERE i.id IN ( \
+             SELECT id FROM item INDEXED BY idx_item_name_zh \
+             WHERE name_zh IS NOT NULL AND name_zh LIKE ?1 ESCAPE '\\' \
+         ) \
          ORDER BY i.id",
         ["%大剑%"],
         &world_tables,
     );
 
-    // item_sources sub-queries (5 channels)
+    // item_sources sub-queries (5 channels + level_object treasure placement / actor_only)
     assert_db_uses_index(
         db,
-        "SELECT tb.map_id, m.name_zh, tb.id, tb.item_num, tb.is_trap \
-         FROM treasure_box tb LEFT JOIN map m ON m.id = tb.map_id \
-         WHERE tb.item_id = ?1 ORDER BY tb.map_id, tb.id",
+        ffr_db::query::world::sql::ITEM_SOURCE_TREASURE_BOXES,
         [1_i64],
         &world_tables,
+    );
+    let mut world_and_level_tables = world_tables.to_vec();
+    world_and_level_tables.push("level_object");
+    assert_db_uses_index(
+        db,
+        ffr_db::query::world::sql::ITEM_SOURCE_TREASURE_PLACEMENTS,
+        rusqlite::params![3001_i64, 0_i64],
+        &world_and_level_tables,
+    );
+    assert_db_uses_index(
+        db,
+        ffr_db::query::world::sql::ITEM_SOURCE_ACTOR_ONLY_TREASURE_BOXES,
+        [1_i64],
+        &world_and_level_tables,
     );
     assert_db_uses_index(
         db,
@@ -1162,9 +1189,17 @@ fn every_world_query_uses_indexes_with_no_full_table_scans() {
             .unwrap()
             .is_empty()
     );
-    assert!(db.untranslated_items("zh-Hans").unwrap().is_empty());
+    // Fixture item 9500 (`FAKE_SEED_NAME` = `未翻訳の種`) is an inline text absent from locres.
+    let zh_untrans_items = db.untranslated_items("zh-Hans").unwrap();
+    assert_eq!(zh_untrans_items.len(), 1);
+    assert_eq!(zh_untrans_items[0].key, 9500);
+    assert_eq!(zh_untrans_items[0].value, "未翻訳の種");
     assert!(db.item_untranslated_fields(1).unwrap().is_empty());
-    assert!(db.untranslated_shops("zh-Hans").unwrap().is_empty());
+    // Fixture shop 2001 (`Harbor_WeaponShop_ShopName` = `テスト武器屋`) is inline and absent from locres.
+    let zh_untrans_shops = db.untranslated_shops("zh-Hans").unwrap();
+    assert_eq!(zh_untrans_shops.len(), 1);
+    assert_eq!(zh_untrans_shops[0].key, 2001);
+    assert_eq!(zh_untrans_shops[0].value, "テスト武器屋");
     assert!(db.shop_untranslated_fields(1).unwrap().is_empty());
     assert!(db.untranslated_quests("zh-Hans").unwrap().is_empty());
     assert!(db.quest_untranslated_fields(10).unwrap().is_empty());

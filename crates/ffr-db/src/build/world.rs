@@ -23,16 +23,6 @@ use crate::build::{ImportCtx, StageStats, format_untranslated_table_counts};
 use crate::error::{DbError, Result};
 use crate::record::encode_doc;
 
-/// Pending row for `world_name` / `world_name_fts`, keyed by `(entity_kind, entity_id)`.
-#[derive(Default)]
-struct WorldNameRow {
-    ja: Option<String>,
-    en: Option<String>,
-    zh: Option<String>,
-}
-
-type WorldNameMap = BTreeMap<(&'static str, i64), WorldNameRow>;
-
 const WORLD_UNTRANSLATED_TABLES: [&str; 13] = [
     "map_untranslated",
     "island_untranslated",
@@ -195,14 +185,12 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
     let valid_quest_board_ids: BTreeSet<i64> = world
         .quest_board()
         .iter()
-        .filter(|e| !e.is_placeholder())
-        .map(|e| e.quest_id)
+        .filter_map(|e| e.quest_id)
         .collect();
 
     let mut total_rows: u64 = 0;
-    let mut world_names: WorldNameMap = BTreeMap::new();
 
-    // 1. Maps
+    // 1. Maps (+ FTS5)
     total_rows += import_maps(
         ctx,
         &world,
@@ -210,7 +198,6 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
         &map_ids,
         &island_types,
         &region_ids,
-        &mut world_names,
         &mut untrans,
     )?;
 
@@ -223,15 +210,8 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
     // 4. Teleport points & derived map_link rows
     total_rows += import_teleports_and_links(ctx, &world, &map_ids)?;
 
-    // 5. Items & seed recipe reference checks
-    total_rows += import_items(
-        ctx,
-        &world,
-        resolver,
-        &item_prices,
-        &mut world_names,
-        &mut untrans,
-    )?;
+    // 5. Items (+ FTS5) & seed recipe reference checks
+    total_rows += import_items(ctx, &world, resolver, &item_prices, &mut untrans)?;
 
     // 6. Treasure boxes
     total_rows += import_treasure_boxes(ctx, &world, &map_ids, &item_prices)?;
@@ -269,9 +249,6 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
         total_rows += import_item_drops(ctx, unit_list, resolver, &item_prices, &mut untrans)?;
     }
 
-    // 13. World multilingual name index + FTS5 in natural PK `(entity_kind, entity_id, lang)` order.
-    total_rows += flush_world_names(ctx, &world_names)?;
-
     let loaded_tables = u64::try_from(store.cached_data_table_count()).unwrap_or(0) + 1; // +1 for DA_MapLandmark
     ctx.record_dir_source(store.export_root(), Some(loaded_tables))?;
 
@@ -298,7 +275,6 @@ fn import_maps(
     map_ids: &BTreeSet<i64>,
     island_types: &BTreeSet<&str>,
     region_ids: &BTreeSet<i64>,
-    world_names: &mut WorldNameMap,
     untrans: &mut WorldUntranslatedCtx<'_>,
 ) -> Result<u64> {
     let mut rows: u64 = 0;
@@ -312,6 +288,12 @@ fn import_maps(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )
         .map_err(|err| DbError::sqlite("准备写入 map 表", err))?;
+    let mut fts_stmt = ctx
+        .tx()
+        .prepare_cached(
+            "INSERT INTO map_fts (rowid, name_ja, name_en, name_zh) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|err| DbError::sqlite("准备写入 map_fts 表", err))?;
     let mut untrans_stmt = ctx
         .tx()
         .prepare_cached(
@@ -376,7 +358,9 @@ fn import_maps(
         .map_err(|err| DbError::sqlite(format!("写入 map 主键 {}", map.id), err))?;
         rows += 1;
 
-        collect_entity_names("map", map.id, &map.name, resolver, world_names);
+        fts_stmt
+            .execute(params![map.id, name_ja, name_en, name_zh])
+            .map_err(|err| DbError::sqlite(format!("写入 map_fts ({})", map.id), err))?;
         rows += untrans.insert_single(
             &mut untrans_stmt,
             "map_untranslated",
@@ -760,13 +744,11 @@ fn import_teleports_and_links(
     Ok(rows)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn import_items(
     ctx: &ImportCtx<'_>,
     world: &WorldData,
     resolver: &TextResolver,
     item_prices: &BTreeMap<i64, i64>,
-    world_names: &mut WorldNameMap,
     untrans: &mut WorldUntranslatedCtx<'_>,
 ) -> Result<u64> {
     let mut rows: u64 = 0;
@@ -780,6 +762,12 @@ fn import_items(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )
         .map_err(|err| DbError::sqlite("准备写入 item 表", err))?;
+    let mut fts_stmt = ctx
+        .tx()
+        .prepare_cached(
+            "INSERT INTO item_fts (rowid, name_ja, name_en, name_zh) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|err| DbError::sqlite("准备写入 item_fts 表", err))?;
     let mut untrans_stmt = ctx
         .tx()
         .prepare_cached(
@@ -838,7 +826,9 @@ fn import_items(
         .map_err(|err| DbError::sqlite(format!("写入 item 主键 {}", item.id), err))?;
         rows += 1;
 
-        collect_entity_names("item", item.id, &item.name, resolver, world_names);
+        fts_stmt
+            .execute(params![item.id, name_ja, name_en, name_zh])
+            .map_err(|err| DbError::sqlite(format!("写入 item_fts ({})", item.id), err))?;
         rows += untrans.insert_single(
             &mut untrans_stmt,
             "item_untranslated",
@@ -1813,74 +1803,6 @@ fn import_item_drops(
                 resolver,
             )?;
         }
-    }
-
-    Ok(rows)
-}
-
-fn collect_entity_names(
-    entity_kind: &'static str,
-    entity_id: i64,
-    ftext: &FTextValue,
-    resolver: &TextResolver,
-    world_names: &mut WorldNameMap,
-) {
-    let resolve_non_blank = |lang: &str| {
-        resolver
-            .resolve_with(ftext, Some(lang), ResolveOptions::strict())
-            .text
-            .filter(|t| !t.trim().is_empty())
-    };
-    let ja = resolve_non_blank(NATIVE_LANGUAGE);
-    let en = resolve_non_blank("en");
-    let zh = resolve_non_blank(MODEL_LANGUAGE);
-    if ja.is_some() || en.is_some() || zh.is_some() {
-        world_names.insert((entity_kind, entity_id), WorldNameRow { ja, en, zh });
-    }
-}
-
-fn flush_world_names(ctx: &ImportCtx<'_>, world_names: &WorldNameMap) -> Result<u64> {
-    let mut rows: u64 = 0;
-
-    let mut name_stmt = ctx
-        .tx()
-        .prepare_cached(
-            "INSERT INTO world_name (id, entity_kind, entity_id, ja, en, zh, en_lower) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )
-        .map_err(|err| DbError::sqlite("准备写入 world_name 表", err))?;
-
-    let mut fts_stmt = ctx
-        .tx()
-        .prepare_cached("INSERT INTO world_name_fts (rowid, ja, en, zh) VALUES (?1, ?2, ?3, ?4)")
-        .map_err(|err| DbError::sqlite("准备写入 world_name_fts 表", err))?;
-
-    let mut row_id = 0_i64;
-    for (&(entity_kind, entity_id), names) in world_names {
-        row_id = row_id.saturating_add(1);
-        let en_lower = names.en.as_deref().map(str::to_lowercase);
-        name_stmt
-            .execute(params![
-                row_id,
-                entity_kind,
-                entity_id,
-                names.ja,
-                names.en,
-                names.zh,
-                en_lower,
-            ])
-            .map_err(|err| {
-                DbError::sqlite(format!("写入 world_name ({entity_kind}, {entity_id})"), err)
-            })?;
-        fts_stmt
-            .execute(params![row_id, names.ja, names.en, names.zh])
-            .map_err(|err| {
-                DbError::sqlite(
-                    format!("写入 world_name_fts ({entity_kind}, {entity_id})"),
-                    err,
-                )
-            })?;
-        rows += 1;
     }
 
     Ok(rows)

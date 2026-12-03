@@ -53,7 +53,9 @@ pub struct TalkEventTransition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TalkEventChoiceBranch {
-    pub index: i64,
+    /// Choice branch index (`None` when `-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<i64>,
     #[serde(default)]
     pub events: Vec<TalkEventTransition>,
 }
@@ -168,8 +170,10 @@ pub struct TalkLine {
     /// Enclosing `TalkId` section index from the preceding header row (`TalkId >= 0`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub talk_id: Option<i64>,
-    /// Speaker label (usually Japanese character/role name or `"None"`).
-    pub speaker: String,
+    /// Speaker label (usually Japanese character/role name), or `None` when unset (`""`, `"None"`,
+    /// or `"-1"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
     /// UE speaker emotion enum (`ETalkSpeakerEmotion::*`).
     pub emotion: String,
     /// UE dialogue window type enum (`ETalkEventWindowType::*`).
@@ -287,10 +291,11 @@ pub fn parse_talk_event_row(
     if let Some(raw_choices) = row.get("ChoicesBranchEventList").and_then(Value::as_array) {
         for (fallback_idx, item) in raw_choices.iter().enumerate() {
             if let Some(obj) = item.as_object() {
-                let index = obj
+                let raw_index = obj
                     .get("Index")
                     .and_then(Value::as_i64)
                     .unwrap_or(fallback_idx as i64);
+                let index = (raw_index >= 0).then_some(raw_index);
                 let events = parse_transition_list(obj.get("EventList"));
                 choice_branches.push(TalkEventChoiceBranch { index, events });
             }
@@ -395,7 +400,9 @@ where
         let row = expect_row_object(raw_row, source_label, &row_prefix)?;
 
         let raw_talk_id = row.get("TalkId").and_then(Value::as_i64).unwrap_or(-1);
-        let speaker = optional_str(row, "Speaker").unwrap_or_else(|| "None".to_owned());
+        let speaker = optional_str(row, "Speaker")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None") && s != "-1");
         let emotion = optional_str(row, "Emotion").unwrap_or_default();
         let window_type = optional_str(row, "WindowType").unwrap_or_default();
         let window_position = optional_str(row, "WindowPosition").unwrap_or_default();
@@ -413,7 +420,7 @@ where
         let is_empty_content = matches!(&content, FTextValue::CultureInvariant { value: None });
         if raw_talk_id >= 0 {
             current_talk_id = Some(raw_talk_id);
-            if is_empty_content && (speaker.is_empty() || speaker.eq_ignore_ascii_case("None")) {
+            if is_empty_content && speaker.is_none() {
                 continue;
             }
         }

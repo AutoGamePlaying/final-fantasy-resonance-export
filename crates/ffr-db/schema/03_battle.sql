@@ -17,19 +17,12 @@ CREATE TABLE unit (
     doc TEXT NOT NULL
 );
 
-CREATE TABLE unit_name (
-    unit_id INTEGER PRIMARY KEY,
-    ja TEXT,
-    en TEXT,
-    zh TEXT
-);
-
-CREATE VIRTUAL TABLE unit_name_fts USING fts5(
-    ja,
-    en,
-    zh,
-    content='unit_name',
-    content_rowid='unit_id',
+CREATE VIRTUAL TABLE unit_fts USING fts5(
+    name_ja,
+    name_en,
+    name_zh,
+    content='unit',
+    content_rowid='id',
     tokenize='trigram'
 );
 
@@ -59,19 +52,12 @@ CREATE TABLE skill (
     doc TEXT NOT NULL
 );
 
-CREATE TABLE skill_name (
-    skill_id INTEGER PRIMARY KEY,
-    ja TEXT,
-    en TEXT,
-    zh TEXT
-);
-
-CREATE VIRTUAL TABLE skill_name_fts USING fts5(
-    ja,
-    en,
-    zh,
-    content='skill_name',
-    content_rowid='skill_id',
+CREATE VIRTUAL TABLE skill_fts USING fts5(
+    name_ja,
+    name_en,
+    name_zh,
+    content='skill',
+    content_rowid='id',
     tokenize='trigram'
 );
 
@@ -104,7 +90,7 @@ CREATE TABLE battle_group (
     can_escape INTEGER NOT NULL CHECK (can_escape IN (0, 1)),
     is_bounty INTEGER NOT NULL CHECK (is_bounty IN (0, 1)),
     ap INTEGER NOT NULL,
-    battle_event_id INTEGER NOT NULL,
+    battle_event_id INTEGER,
     doc TEXT NOT NULL
 );
 
@@ -117,6 +103,7 @@ CREATE TABLE battle_group_member (
 
 CREATE TABLE encounter (
     pool_path TEXT NOT NULL,
+    pool_path_raw TEXT,
     region TEXT,
     row_key TEXT NOT NULL,
     battle_group_id INTEGER NOT NULL,
@@ -128,7 +115,7 @@ CREATE TABLE encounter (
 CREATE TABLE unit_ai (
     unit_id INTEGER PRIMARY KEY,
     row_key TEXT NOT NULL,
-    ai_id INTEGER NOT NULL,
+    ai_id INTEGER,
     fight_skill_id INTEGER NOT NULL,
     doc TEXT NOT NULL
 );
@@ -146,6 +133,7 @@ CREATE TABLE enemy_chapter (
     source TEXT NOT NULL,
     battle_group_id INTEGER NOT NULL,
     source_ref TEXT NOT NULL,
+    source_ref_raw TEXT,
     PRIMARY KEY (unit_id, chapter_no, source, battle_group_id, source_ref)
 );
 

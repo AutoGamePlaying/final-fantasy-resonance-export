@@ -174,7 +174,10 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
 
         // 1. Enhanced Input: InputAction
         match parse_input_action(&doc, &rel_label) {
-            Ok(Some(ia)) => {
+            Ok(Some(mut ia)) => {
+                if let Some(canon) = ctx.canonical_asset_package(&ia.path) {
+                    ia.path = canon.to_owned();
+                }
                 if !known_action_ids.insert(ia.id.clone())
                     || !known_action_paths.insert(ia.path.clone())
                 {
@@ -198,7 +201,10 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
 
         // 2. Enhanced Input: InputMappingContext
         match parse_input_mapping_context(&doc, &rel_label) {
-            Ok(Some(imc)) => {
+            Ok(Some(mut imc)) => {
+                if let Some(canon) = ctx.canonical_asset_package(&imc.path) {
+                    imc.path = canon.to_owned();
+                }
                 if !known_context_ids.insert(imc.id.clone())
                     || !known_context_paths.insert(imc.path.clone())
                 {
@@ -229,7 +235,10 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
 
         // 3. Blueprint / WidgetBlueprint
         match parse_blueprint(&doc, &rel_label) {
-            Ok(Some(bp)) => {
+            Ok(Some(mut bp)) => {
+                if let Some(canon) = ctx.canonical_asset_package(&bp.path) {
+                    bp.path = canon.to_owned();
+                }
                 if !known_bp_paths.insert(bp.path.clone()) {
                     ctx.record_issue(
                         "duplicate_blueprint",
@@ -333,7 +342,10 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
         }
 
         match parse_data_asset(&doc, &rel_label) {
-            Ok(Some(da)) => {
+            Ok(Some(mut da)) => {
+                if let Some(canon) = ctx.canonical_asset_package(&da.path) {
+                    da.path = canon.to_owned();
+                }
                 if !known_da_paths.insert(da.path.clone()) {
                     ctx.record_issue(
                         "duplicate_data_asset",
@@ -462,13 +474,13 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
             .map_err(|err| DbError::sqlite("准备写入 blueprint", err))?;
         let mut stmt_comp = tx
             .prepare_cached(
-                "INSERT INTO blueprint_component (blueprint_id, name, class, doc) \
+                "INSERT INTO blueprint_component (blueprint_path, name, class, doc) \
                  VALUES (?1, ?2, ?3, ?4)",
             )
             .map_err(|err| DbError::sqlite("准备写入 blueprint_component", err))?;
         let mut stmt_widget = tx
             .prepare_cached(
-                "INSERT INTO widget_node (blueprint_id, name, class, parent_name, ord, doc) \
+                "INSERT INTO widget_node (blueprint_path, name, class, parent_name, ord, doc) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .map_err(|err| DbError::sqlite("准备写入 widget_node", err))?;

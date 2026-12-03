@@ -5,8 +5,10 @@ CREATE TABLE talk_event (
     id TEXT PRIMARY KEY,
     event_type TEXT NOT NULL,
     sequence_path TEXT,
+    sequence_path_raw TEXT,
     sequence_id INTEGER,
     talk_table_path TEXT,
+    talk_table_path_raw TEXT,
     is_skip_confirm INTEGER NOT NULL CHECK (is_skip_confirm IN (0, 1)),
     encount_group_id INTEGER,
     doc TEXT NOT NULL
@@ -24,10 +26,11 @@ CREATE TABLE talk_event_next (
 
 CREATE TABLE talk_line (
     table_path TEXT NOT NULL,
+    table_path_raw TEXT,
     row TEXT NOT NULL,
     ord INTEGER NOT NULL,
     talk_id INTEGER,
-    speaker TEXT NOT NULL,
+    speaker TEXT,
     emotion TEXT NOT NULL,
     text_ns TEXT,
     text_key TEXT,
@@ -53,15 +56,16 @@ CREATE TABLE map_unit (
     name_ja TEXT,
     name_en TEXT,
     name_zh TEXT,
-    primary_asset TEXT,
+    primary_asset_path TEXT,
+    primary_asset_path_raw TEXT,
     doc TEXT NOT NULL
 );
 
 CREATE TABLE class_ref (
     raw_name TEXT PRIMARY KEY,
     normalized TEXT NOT NULL,
-    ue_class_id TEXT,
-    blueprint_id TEXT
+    ue_class_path TEXT,
+    blueprint_path TEXT
 );
 
 CREATE TABLE talk_line_untranslated (

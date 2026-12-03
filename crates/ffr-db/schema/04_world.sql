@@ -5,7 +5,7 @@
 CREATE TABLE map (
     id INTEGER PRIMARY KEY,
     row_key TEXT NOT NULL,
-    group_id INTEGER NOT NULL,
+    group_id INTEGER,
     island TEXT NOT NULL,
     region_id INTEGER,
     same_map_id INTEGER,
@@ -20,6 +20,15 @@ CREATE TABLE map (
     danger_level INTEGER NOT NULL,
     encount_group_id INTEGER,
     doc TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE map_fts USING fts5(
+    name_ja,
+    name_en,
+    name_zh,
+    content='map',
+    content_rowid='id',
+    tokenize='trigram'
 );
 
 CREATE TABLE island (
@@ -126,6 +135,15 @@ CREATE TABLE item (
     doc TEXT NOT NULL
 );
 
+CREATE VIRTUAL TABLE item_fts USING fts5(
+    name_ja,
+    name_en,
+    name_zh,
+    content='item',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
 CREATE TABLE shop (
     id INTEGER PRIMARY KEY,
     row_key TEXT NOT NULL,
@@ -199,8 +217,8 @@ CREATE TABLE quest_prize (
 
 CREATE TABLE quest_board (
     row_key TEXT PRIMARY KEY,
-    quest_id INTEGER NOT NULL,
-    quest_board_id INTEGER NOT NULL,
+    quest_id INTEGER,
+    quest_board_id INTEGER,
     quest_type TEXT NOT NULL,
     is_placeholder INTEGER NOT NULL,
     title_ns TEXT,
@@ -214,7 +232,7 @@ CREATE TABLE quest_board (
 CREATE TABLE quest_board_reward (
     quest_board_row_key TEXT NOT NULL,
     reward_index INTEGER NOT NULL,
-    quest_id INTEGER NOT NULL,
+    quest_id INTEGER,
     item_id INTEGER,
     item_num INTEGER,
     money INTEGER,
@@ -296,26 +314,6 @@ CREATE TABLE item_drop (
     unit_name_en TEXT,
     unit_name_zh TEXT,
     PRIMARY KEY (unit_id, drop_kind)
-);
-
-CREATE TABLE world_name (
-    id INTEGER PRIMARY KEY,
-    entity_kind TEXT NOT NULL,
-    entity_id INTEGER NOT NULL,
-    ja TEXT,
-    en TEXT,
-    zh TEXT,
-    en_lower TEXT,
-    UNIQUE (entity_kind, entity_id)
-);
-
-CREATE VIRTUAL TABLE world_name_fts USING fts5(
-    ja,
-    en,
-    zh,
-    content='world_name',
-    content_rowid='id',
-    tokenize='trigram'
 );
 
 CREATE TABLE map_untranslated (

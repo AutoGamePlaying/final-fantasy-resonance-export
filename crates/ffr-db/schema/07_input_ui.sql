@@ -52,19 +52,19 @@ CREATE TABLE blueprint (
 );
 
 CREATE TABLE blueprint_component (
-    blueprint_id TEXT NOT NULL,
+    blueprint_path TEXT NOT NULL,
     name TEXT NOT NULL,
     class TEXT NOT NULL,
     doc TEXT NOT NULL,
-    PRIMARY KEY (blueprint_id, name)
+    PRIMARY KEY (blueprint_path, name)
 );
 
 CREATE TABLE widget_node (
-    blueprint_id TEXT NOT NULL,
+    blueprint_path TEXT NOT NULL,
     name TEXT NOT NULL,
     class TEXT NOT NULL,
     parent_name TEXT,
     ord INTEGER NOT NULL,
     doc TEXT NOT NULL,
-    PRIMARY KEY (blueprint_id, name)
+    PRIMARY KEY (blueprint_path, name)
 );

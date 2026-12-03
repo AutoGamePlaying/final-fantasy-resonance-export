@@ -317,6 +317,15 @@ fn synthetic_battle_queries_alignment_issues_and_indexes() {
         .encounters_in_pool("Encount/00Test/DT_00Test_Encount")
         .expect("encounters_in_pool");
     assert_eq!(pool_entries.len(), 3);
+    assert_eq!(
+        pool_entries[0].pool_path,
+        "/Game/Datatable/Encount/00Test/DT_00Test_Encount"
+    );
+    assert_eq!(
+        db.encounters_in_pool("/Game/Datatable/Encount/00Test/DT_00Test_Encount")
+            .expect("encounters_in_pool full path"),
+        pool_entries
+    );
 
     // 6. Enemy <-> Chapter alignment against EnemyChapterIndex.
     for ch in chapters.chapters() {
@@ -395,7 +404,8 @@ fn synthetic_battle_queries_alignment_issues_and_indexes() {
     assert!(
         issues.iter().any(|i| {
             i.kind == "dangling_battle_group_ref"
-                && i.subject == "encounter:Encount/00Test/DT_00Test_Encount:PoolDangling"
+                && i.subject
+                    == "encounter:/Game/Datatable/Encount/00Test/DT_00Test_Encount:PoolDangling"
         }),
         "expected dangling_battle_group_ref for PoolDangling, got {issues:?}"
     );
@@ -410,12 +420,10 @@ fn synthetic_battle_queries_alignment_issues_and_indexes() {
     // 9. Query-plan checks via assert_db_uses_index across all battle tables.
     let tables = &[
         "unit",
-        "unit_name",
-        "unit_name_fts",
+        "unit_fts",
         "unit_resistance",
         "skill",
-        "skill_name",
-        "skill_name_fts",
+        "skill_fts",
         "unit_skill",
         "command_skill",
         "battle_group",
@@ -449,25 +457,25 @@ fn synthetic_battle_queries_alignment_issues_and_indexes() {
     );
     assert_db_uses_index(
         db,
-        "SELECT u.id, u.doc FROM unit_name_fts JOIN unit u ON u.id = unit_name_fts.rowid WHERE unit_name_fts MATCH ?1 AND u.name_zh != ?2 ORDER BY u.id",
-        ["zh : \"霜翼试\"", "霜翼试"],
+        "SELECT u.id, u.doc FROM unit_fts JOIN unit u ON u.id = unit_fts.rowid WHERE unit_fts MATCH ?1 AND u.name_zh != ?2 ORDER BY u.id",
+        ["name_zh : \"霜翼试\"", "霜翼试"],
         tables,
     );
     assert_db_uses_index(
         db,
-        "SELECT u.id, u.doc FROM unit_name n INDEXED BY idx_unit_name_col_zh JOIN unit u ON u.id = n.unit_id WHERE n.zh IS NOT NULL AND n.zh LIKE ?1 ESCAPE '\\' AND n.zh != ?2 ORDER BY u.id",
+        "SELECT u.id, u.doc FROM unit u WHERE u.id IN (SELECT id FROM unit INDEXED BY idx_unit_name_zh WHERE name_zh IS NOT NULL AND name_zh LIKE ?1 ESCAPE '\\' AND name_zh != ?2) ORDER BY u.id",
         ["%霜翼%", "霜翼"],
         tables,
     );
     assert_db_uses_index(
         db,
-        "SELECT s.id, s.doc FROM skill_name_fts JOIN skill s ON s.id = skill_name_fts.rowid WHERE skill_name_fts MATCH ?1 AND s.name_zh != ?2 ORDER BY s.id",
-        ["zh : \"试作冰\"", "试作冰"],
+        "SELECT s.id, s.doc FROM skill_fts JOIN skill s ON s.id = skill_fts.rowid WHERE skill_fts MATCH ?1 AND s.name_zh != ?2 ORDER BY s.id",
+        ["name_zh : \"试作冰\"", "试作冰"],
         tables,
     );
     assert_db_uses_index(
         db,
-        "SELECT s.id, s.doc FROM skill_name n INDEXED BY idx_skill_name_col_en JOIN skill s ON s.id = n.skill_id WHERE n.en IS NOT NULL AND n.en LIKE ?1 ESCAPE '\\' AND n.en != ?2 ORDER BY s.id",
+        "SELECT s.id, s.doc FROM skill s WHERE s.id IN (SELECT id FROM skill INDEXED BY idx_skill_name_en WHERE name_en IS NOT NULL AND name_en LIKE ?1 ESCAPE '\\' AND name_en != ?2) ORDER BY s.id",
         ["%ic%", "ic"],
         tables,
     );
@@ -569,7 +577,11 @@ fn synthetic_battle_queries_alignment_issues_and_indexes() {
     );
 
     // 11. Companion `*_untranslated` queries & index verification.
-    assert!(db.untranslated_units("zh-Hans").unwrap().is_empty());
+    // Fixture unit 9204 (`テスト未訳敵` / `テスト用未訳`) is intentionally omitted from `zh-Hans.json`
+    // and therefore recorded with reason `missing_in_locres`, while unit 9101 is fully translated.
+    let zh_untrans_units = db.untranslated_units("zh-Hans").unwrap();
+    assert_eq!(zh_untrans_units.len(), 2);
+    assert!(zh_untrans_units.iter().all(|u| u.key == 9204));
     assert!(db.unit_untranslated_fields(9101).unwrap().is_empty());
     assert!(db.untranslated_skills("zh-Hans").unwrap().is_empty());
     assert!(db.skill_untranslated_fields(95001).unwrap().is_empty());

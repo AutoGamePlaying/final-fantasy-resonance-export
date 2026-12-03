@@ -19,6 +19,7 @@ pub mod hash;
 pub mod paths;
 pub mod query;
 pub mod record;
+pub mod relations;
 pub mod schema;
 pub mod testing;
 pub(crate) mod util;
@@ -39,7 +40,18 @@ pub use paths::{
     DbPaths, ResolvedBuildPaths, default_db_path_from_deps, default_db_path_from_env,
     resolve_db_path,
 };
+pub use query::events::{
+    BattleCommonEventDetail, BattleCommonEventPlayRef, BattleEventDetail, BattleEventPlayItem,
+    BattleEventPlayRef, BattleEventTriggerDetail, ChatEventDetail, QuestBoardConditionRow,
+    QuestBoardEventRef, ResolvedChatLine, TalkEventPlaySources,
+};
+pub use query::levels::{TreasureBoxObject, TreasureMatch};
 pub use query::text::{TextHit, UntranslatedField, UntranslatedTextEntry};
+pub use relations::{
+    DbRelationRow, RELATIONS, RelationChange, RelationComparison, RelationDef, RelationKey,
+    RelationKind, compare_relations, format_relation_signature, populate_db_relations,
+    read_relations_from_path, read_relations_on_conn,
+};
 pub use schema::{
     DB_APPLICATION_ID, DB_PAGE_SIZE, META_KEY_BUILDER_VERSION, META_KEY_GAME_BUILD_ID,
     META_KEY_SCHEMA_VERSION, SCHEMA_PARTS, SCHEMA_VERSION, SchemaPart,

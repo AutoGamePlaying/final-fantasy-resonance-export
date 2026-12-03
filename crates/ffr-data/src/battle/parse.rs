@@ -218,12 +218,13 @@ pub fn parse_unit_ai(table: &DataTable, source_label: &str) -> Result<Vec<UnitAi
             ));
         }
 
+        let raw_ai_id = expect_i64(row, "aiId", source_label, &row_prefix)?;
         profiles.push(UnitAiProfile {
             row_key: row_key.clone(),
             id,
             fight_skill_id: expect_i64(row, "fightSkillId", source_label, &row_prefix)?,
             chase_skill_id: expect_i64(row, "chaseSkillId", source_label, &row_prefix)?,
-            ai_id: expect_i64(row, "aiId", source_label, &row_prefix)?,
+            ai_id: (raw_ai_id >= 0).then_some(raw_ai_id),
             counter_skill_ids: parse_i64_array(
                 row,
                 "counterSkillIdList",
@@ -326,6 +327,7 @@ pub fn parse_battle_groups(table: &DataTable, source_label: &str) -> Result<Vec<
             parse_i64_array(row, "locationIdList", source_label, &row_prefix, false)?;
         let added_passive_skill_ids = parse_added_passive_list(row, source_label, &row_prefix)?;
 
+        let raw_battle_event_id = expect_i64(row, "battleEventId", source_label, &row_prefix)?;
         groups.push(BattleGroup {
             row_key: row_key.clone(),
             id,
@@ -348,7 +350,8 @@ pub fn parse_battle_groups(table: &DataTable, source_label: &str) -> Result<Vec<
                 source_label,
                 &row_prefix,
             )?,
-            battle_event_id: expect_i64(row, "battleEventId", source_label, &row_prefix)?,
+            // `DT_BtlEventDataBundle` IDs start at 2; both `-1` and `0` mean no battle event.
+            battle_event_id: (raw_battle_event_id > 0).then_some(raw_battle_event_id),
             battle_finish_event_id: expect_string(
                 row,
                 "battleFinishEventId",

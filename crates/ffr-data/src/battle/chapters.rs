@@ -51,7 +51,8 @@ pub struct EnemyChapterSource {
     pub chapter_no: i64,
     pub kind: EnemyChapterSourceKind,
     pub battle_group_id: i64,
-    /// Relative table path or composite key identifying the static source.
+    /// Full UE DataTable package path (`/Game/Datatable/...`) or composite key identifying the
+    /// static source.
     pub source_ref: String,
 }
 
@@ -181,7 +182,7 @@ impl EnemyChapterIndex {
                     let Some(chapters) = island.and_then(|isl| island_chapters.get(isl)) else {
                         continue;
                     };
-                    let source_ref = format!("Encount/{region_name}/{file_stem}");
+                    let source_ref = format!("/Game/Datatable/Encount/{region_name}/{file_stem}");
                     for entry in entries {
                         record_bg(
                             entry.battle_group_id,
@@ -220,7 +221,7 @@ impl EnemyChapterIndex {
                 if table.row_struct != "TalkEventData" {
                     continue;
                 }
-                let source_ref = format!("{subdir}/{file_stem}");
+                let source_ref = format!("/Game/Datatable/{subdir}/{file_stem}");
                 for raw_row in table.rows.values() {
                     let Some(bg_id) = raw_row
                         .as_object()

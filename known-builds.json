@@ -1,7 +1,7 @@
 [
   {
-    "registered_at": "2026-11-30",
-    "note": "Schema v4, game files + .usmap only. Baseline: built by the user on Windows with the released tool (cb20800), using their own .usmap dump (file ac02bb30…, content 31ae0fac…). An independent Linux build from a different dump of the same schema (file af38d4a0…, same content hash) produced the identical database, so any .usmap with this content hash yields this result.",
+    "registered_at": "2026-12-02",
+    "note": "Schema v5, game files + .usmap only. Built on Linux end to end from the game files (build-db) with the v5 working tree on top of 2f3dcd4 (not yet committed when registered); a separate build from the exported JSON produced the identical database. .usmap dump: file af38d4a0…, content 31ae0fac…; any .usmap with this content hash yields this result. To be rebased on the user's Windows build with the released tool.",
     "game_version": {
       "steam": {
         "app_id": 3259780,
@@ -62,9 +62,9 @@
     },
     "inputs": {
       "usmap": {
-        "file_name": "FFRS-24250053-ac02bb30.usmap",
+        "file_name": "FFRS-5.6.1-0+UE5-30afe5ff.usmap",
         "size": 2466510,
-        "file_sha256": "ac02bb301bfcc584d72bd6ec9923e3c3cd6f83a6cee34e8f5b5ad0069e9f36ba",
+        "file_sha256": "af38d4a0b84491848500d33fa7ad7411dc3638da8e5248c62a30a3c24cdd5a77",
         "content_sha256": "31ae0fac2b6cea1190e8b62ce8faee2cf6d84cfbaa850d1f01cd540dde822338",
         "type_count": 13012,
         "enum_count": 2136
@@ -73,7 +73,7 @@
     "tools": {
       "ffr_export": {
         "version": "0.1.0",
-        "git_commit": "cb20800b0789",
+        "git_commit": "2f3dcd43069a",
         "cue4parse_version": "1.2.2.202611"
       },
       "ffr_db": {
@@ -82,11 +82,11 @@
     },
     "database": {
       "file_name": "ffr.sqlite",
-      "size": 547799040,
-      "schema_version": 4,
+      "size": 550232064,
+      "schema_version": 5,
       "sqlite_version": "3.54.1",
-      "file_sha256": "fc48c7fe5c7e75a1aadf69e2182f27d7d52ccf563f7bf35e30a268ff0498fa1b",
-      "content_sha256": "37432d3fdc55c9c75003532e4b13f4db88b98fecfa6b84718011ebcdb7010a31",
+      "file_sha256": "c8f65f159560aa79a9593bee7123765e135518e6320a0045a4cb30120e27ce3a",
+      "content_sha256": "35070d2c9c100bf52da8f613c97c79e645631857d07dbffb99f1f2aff459a70c",
       "hash_format": 1,
       "tables": [
         {
@@ -102,7 +102,7 @@
         {
           "name": "asset_ref",
           "rows": 90009,
-          "sha256": "ec6e2159e5636dc3d8ad512990d856e650ba29ff99b5be2a3a148c9f3d0a956e"
+          "sha256": "5b90f296bfc1058da9d22e8d7f7865aa9cadd0386dfa1de277080a79a56f9dda"
         },
         {
           "name": "asset_tag",
@@ -110,9 +110,39 @@
           "sha256": "2e56d5f32cdeb4d837060777d48ae5b64ed93dfabc76d341375a0c3b4287a5c7"
         },
         {
+          "name": "battle_common_event",
+          "rows": 7,
+          "sha256": "a51dde20dd17ca14847b2f02bf4780f0faa8c396968e88a97b8863f1a52b91fc"
+        },
+        {
+          "name": "battle_common_event_play",
+          "rows": 8,
+          "sha256": "1d8620a15fb1acf5779994d62705ef70e7bc589e2c51b0e41771f9b9241d0674"
+        },
+        {
+          "name": "battle_common_event_trigger",
+          "rows": 8,
+          "sha256": "eab6a4eb54eb01916d008f1096d340467590a891467ef846e53cbf58c3826f37"
+        },
+        {
+          "name": "battle_event",
+          "rows": 45,
+          "sha256": "cf013e3ccb1140ab66d0f02394483bc1621859aa8c664e765fb370f31521ab09"
+        },
+        {
+          "name": "battle_event_play",
+          "rows": 51,
+          "sha256": "16ad3a350daa66cc6b7ba2a21bba2e5f92c89793b65b00e0360197bc51322d01"
+        },
+        {
+          "name": "battle_event_trigger",
+          "rows": 52,
+          "sha256": "153366bc7d39961204a2f1ce124bc7cebd579d87022229274e4f09322536ea29"
+        },
+        {
           "name": "battle_group",
           "rows": 678,
-          "sha256": "e2c3e8507796d81a2f4ea878300a8b09d6356ff70297da843baefe4aa80fe14f"
+          "sha256": "ffebce071fd10df222c2c7f2203cd3a2fa4cfd33de104ba2eb284ff81cdfb0d3"
         },
         {
           "name": "battle_group_member",
@@ -132,12 +162,12 @@
         {
           "name": "blueprint_component",
           "rows": 6244,
-          "sha256": "c775f79a8b34dcfeb71ff9a8db517baa292ffbfcd8660358a1978078cc60324b"
+          "sha256": "6eb64759694ace4ba1912b5653515d2def2e1b9c639e853553026e39fd38f82f"
         },
         {
           "name": "build_issue",
-          "rows": 4212,
-          "sha256": "fd48fa37002383f685e5fe00df0c47565a62bc54fd7423051ee3d084e78ff0bc"
+          "rows": 4153,
+          "sha256": "02215ffd939e01800f21aaf2c8b157c0395e5c901100de514f96dbd7c87e1982"
         },
         {
           "name": "chapter",
@@ -150,9 +180,29 @@
           "sha256": "79608f90febbb14b17850edb6e0788eda6f31539311328d95c4a77d6c673624a"
         },
         {
+          "name": "chat_event",
+          "rows": 107,
+          "sha256": "7117767fea225404e354acedd806ab7c1a115ac7c81b6f5fe9e703682e35339c"
+        },
+        {
+          "name": "chat_event_untranslated",
+          "rows": 102,
+          "sha256": "604bcfaca6c859d6277eff4b362d154a5e89ed9fd1f387e8e733abbbfd84760e"
+        },
+        {
+          "name": "chat_line",
+          "rows": 496,
+          "sha256": "888106acdcd279e5cf44fcbd9e751977795eab5fc3a05c472cf357dc661ed8ad"
+        },
+        {
+          "name": "chat_line_untranslated",
+          "rows": 16,
+          "sha256": "d7f84eaa4742f98da0054f6a6917461530f55bed68fd8b92c94cecf4a076fd00"
+        },
+        {
           "name": "class_ref",
           "rows": 3608,
-          "sha256": "70171b560dd5ec7ea3bf18c1e68a95c60b215ed51a53a0fa0a4d2039c0e5fb0f"
+          "sha256": "d5662ce8dfaa3131759fbed220440a38f4ceb2428e2e84632abda9b935178d0c"
         },
         {
           "name": "command_skill",
@@ -175,24 +225,29 @@
           "sha256": "96eae88bad6a21e33a3905faf90a85712abd524a1f1759de0ee11d579e96b16d"
         },
         {
+          "name": "db_relation",
+          "rows": 186,
+          "sha256": "79c2c25b5750c86302f0012106a5c15f5e969d2307125e6ba6160a20ddb05803"
+        },
+        {
           "name": "dt_row",
           "rows": 60436,
-          "sha256": "ee1764790a655d936bd27e3a7157deb153b848755f36e11fb2fbeccf7f92df61"
+          "sha256": "4575677dd7cf1d84f1c7abff3ebf1267ff0bc20620d6bd61bea79fbe219cfb55"
         },
         {
           "name": "dt_table",
           "rows": 1724,
-          "sha256": "986937648903483055c8f7f8f230053d14accd1c02f78fac350e3e8ee390da3c"
+          "sha256": "30c8e785b63caf18009da97b59ed1adaa29e58b52da28bdab4ade0bc20d0dd88"
         },
         {
           "name": "encounter",
           "rows": 600,
-          "sha256": "c810176c74ab16c8a0ab2de13d49d343bafd8a4ed7e4dd8fc171c247a72377ba"
+          "sha256": "8f91fabee2393cf78b329d975fbf09eecca40cc3f330a0ae9b18042bb9ffcf6d"
         },
         {
           "name": "enemy_chapter",
           "rows": 991,
-          "sha256": "ea869bb470347cb68823850e5fbe1ee7c00dd08c6822859759d3a34ad1bbffaf"
+          "sha256": "cfef57294234ff25eb030592562f52318f0104324f00be00b73380468e300c24"
         },
         {
           "name": "flag_condition",
@@ -261,13 +316,13 @@
         },
         {
           "name": "item_untranslated",
-          "rows": 50,
-          "sha256": "632f2004941d109886abb48a89c0a0e2cc334dc095d8451c9d26b3eff42e3b09"
+          "rows": 58,
+          "sha256": "a5ea6d16c4c622e41c5687d325160a129692d93ec4c157288a27e7427f770c3b"
         },
         {
           "name": "level",
           "rows": 1545,
-          "sha256": "60b614e4cb6766cb7fa3d28a864db85d192ab5aca329ad342803ab485f04412f"
+          "sha256": "ae483a607e1de80bd24177c115ba4e0baeaabc8dbfd8618be8a6c4f1cc63a815"
         },
         {
           "name": "level_map",
@@ -277,7 +332,7 @@
         {
           "name": "level_object",
           "rows": 5580,
-          "sha256": "c8186808c0babf8cbb581e2ccda7abf46947b8d4cddc68deff1ce0e71027978e"
+          "sha256": "4b9f8ba02ab988f92cca104e1fe01e7aeb06dddc1d88abc010a83eb3c40ae014"
         },
         {
           "name": "level_object_talk",
@@ -307,12 +362,12 @@
         {
           "name": "map",
           "rows": 186,
-          "sha256": "09d590b03fdb04a7f9830582a0a9cf06c0122c2680eabb0b516c0073ba46a64b"
+          "sha256": "96f46f726aa0c8b74273fd9a09f20755c040fa246e2e5e9889da2f6b0e6cdcc3"
         },
         {
           "name": "map_edge",
           "rows": 791,
-          "sha256": "66653ca7df9932dd1a6749cbc0c4173e2913c7b189c640c49fcc1377d06e2d6a"
+          "sha256": "af6ae38f8df535135021b6fc0d7766b1a57555f4f5415309c55d498a2f06b47b"
         },
         {
           "name": "map_link",
@@ -332,7 +387,7 @@
         {
           "name": "map_unit",
           "rows": 380,
-          "sha256": "9501113bb19c01166b44dcdd79a1b3cf3f11cb35e9274d549f5ed42ff1c94b85"
+          "sha256": "ada605ba19c49d6988c9bf6f9375984d9ecddac89901311978984946632c8408"
         },
         {
           "name": "map_unit_untranslated",
@@ -341,8 +396,8 @@
         },
         {
           "name": "map_untranslated",
-          "rows": 0,
-          "sha256": "fa273cbb16c527d5f55dc4a77fcec4d90c0ab66cf073dc99a9f001e63bb800ff"
+          "rows": 2,
+          "sha256": "66ae2a3e69e37128018ba0b2bdca8c2832fe95ec686385067d2ee7dcb84e0d3d"
         },
         {
           "name": "marker",
@@ -352,7 +407,7 @@
         {
           "name": "meta",
           "rows": 3,
-          "sha256": "6efd5667fa8a9957b31305f27cc45395ccee33eb4a06e95ea0914370282e82c6"
+          "sha256": "d23af3a8213a0acfbc770e4f82c2872323bbce18e6484aea0336c1f600658193"
         },
         {
           "name": "playable_unit",
@@ -372,7 +427,17 @@
         {
           "name": "quest_board",
           "rows": 10,
-          "sha256": "557b4e5626e133441ccd0dad2e63e96fcd6a3786c531eae3b014c16ec0a60263"
+          "sha256": "4edf6dad390d762c0b7c0ec39620ceeb109065dbbe7c46463c93e05709d4cfe5"
+        },
+        {
+          "name": "quest_board_condition",
+          "rows": 8,
+          "sha256": "a855021c5339092d1e1514330555c63c9ea0b1a1520a2ad729409786b23f58a6"
+        },
+        {
+          "name": "quest_board_event",
+          "rows": 8,
+          "sha256": "1394b042f178ed1d539096e83341fe222452ab1626aef627b3bbaf048893c5b4"
         },
         {
           "name": "quest_board_reward",
@@ -381,8 +446,8 @@
         },
         {
           "name": "quest_board_untranslated",
-          "rows": 0,
-          "sha256": "e0799a8cec763cdedf5c07d6a49cef61bc83db4db53b9e15b3f539d7cfd49b4f"
+          "rows": 26,
+          "sha256": "e1a733c0430de8d423fc0bee043e9e9b6e6cc78b3c02c3ce7cdcae07d86f3b45"
         },
         {
           "name": "quest_prize",
@@ -416,8 +481,8 @@
         },
         {
           "name": "save_point_command_untranslated",
-          "rows": 0,
-          "sha256": "ae67e5035399e2734e8896f86acf1ab31c21c7f35bc296d558c53c377f2135c8"
+          "rows": 2,
+          "sha256": "be7efd9cd533cb16d34ce831b9e2f5ac77cfc8752be2359100d0e8bf678b599d"
         },
         {
           "name": "sequence",
@@ -451,8 +516,8 @@
         },
         {
           "name": "shop_untranslated",
-          "rows": 0,
-          "sha256": "e78f54d4374fe28c75c88025cfd46ae1a775d95ea115bd719ec0d596df94349c"
+          "rows": 210,
+          "sha256": "66e2993f8741ed213a800fe717497459cb0069695024d078160c77ec449f08a9"
         },
         {
           "name": "skill",
@@ -460,14 +525,9 @@
           "sha256": "19ec74347fd79d048ce40ac93e558f674771462a679f0458ae6cf769cd127e80"
         },
         {
-          "name": "skill_name",
-          "rows": 1167,
-          "sha256": "e5aa69db182169bb1fd7293259cfe65f84b80f9602201eb2afef922609d48f77"
-        },
-        {
           "name": "skill_untranslated",
-          "rows": 1275,
-          "sha256": "8ddd4f1f84fac235a410da6dc949cb06688d6815adf56c9aac31e9c26b177365"
+          "rows": 1279,
+          "sha256": "cec5819da75151c863d39a0a67b4a9b2cb58e59f06ad6779bc04938075ed1e45"
         },
         {
           "name": "snapshot",
@@ -491,13 +551,13 @@
         },
         {
           "name": "source",
-          "rows": 10,
-          "sha256": "107a68fd8f6fa469c510fe65bf8e91b1d0aa09294f1927943d21319b84a69329"
+          "rows": 11,
+          "sha256": "3523c8eea7bd04f9eee95a365ff366a19ced8ba5e1f5642430f9a70b138aa91f"
         },
         {
           "name": "stage_report",
-          "rows": 11,
-          "sha256": "adad6423090d7a273c30490c6fd44388b3856b72dc3b5e4e8331222cd7f38a2b"
+          "rows": 12,
+          "sha256": "cc885c2be1cee861f0d5ef01aba849affca9668af47838dd6eb744fb410268df"
         },
         {
           "name": "string_table",
@@ -512,22 +572,22 @@
         {
           "name": "talk_event",
           "rows": 3442,
-          "sha256": "d748957f4e83ddaab6f8389babff7e391e57497ad252ea743b982702fd6efb3d"
+          "sha256": "e34105ab5f9b401539a0b523603d9f3a0eddd9552447f0e31fe78e6d103f04c0"
         },
         {
           "name": "talk_event_next",
           "rows": 2184,
-          "sha256": "2be64a85d61a0c186eff59f181974c1755d65df02fb69430401718eb8a79a00b"
+          "sha256": "c10cfe5072ec6c2385372fb4b25a41f61b608b5bbe42ca7f7b7354a025b776ca"
         },
         {
           "name": "talk_line",
           "rows": 15152,
-          "sha256": "3d6b3db04dfcbbdb7f121ee76edbc8c5eb54c4238ba0fc6002d58e93b4dcfbca"
+          "sha256": "5c375410f30eb2c15bc982c219047d73b017a716d231cbfacf73a6b66a60c236"
         },
         {
           "name": "talk_line_untranslated",
-          "rows": 331,
-          "sha256": "a2f2954890afb7ed6d66399121c3dd773831f743c6dad51b879d25d0a4a1f823"
+          "rows": 751,
+          "sha256": "a0c39f3473daab6e757e6ad780aa3b67369efbd91037ac745e4397d02039ae68"
         },
         {
           "name": "teleport_point",
@@ -541,8 +601,8 @@
         },
         {
           "name": "text",
-          "rows": 26725,
-          "sha256": "326d469f4fc80e78bcfbdae7085f356e87b15837be73d63a83850c65614408b2"
+          "rows": 27111,
+          "sha256": "1d1013c46fdfdacab5ec7ac23f97afdada0d22ecb89661e0270324c4c6f9518c"
         },
         {
           "name": "text_language",
@@ -551,8 +611,8 @@
         },
         {
           "name": "text_untranslated",
-          "rows": 5678,
-          "sha256": "0ab1db6d623f990d44d791aef437ecef9c917803e6b6e211e91aeee0716ea3d8"
+          "rows": 6450,
+          "sha256": "bebbe9bd21358ac9a947f1cacc68aa525caed6ec5fbc14678b3dfd49d9e021aa"
         },
         {
           "name": "transition_point",
@@ -592,12 +652,7 @@
         {
           "name": "unit_ai",
           "rows": 626,
-          "sha256": "a60666c647c8e74d77be346ba81592213bd17cb9dc2f5dd327cb133e8618899e"
-        },
-        {
-          "name": "unit_name",
-          "rows": 643,
-          "sha256": "f6473c3aa0c768a14a6294f385a4199aad31c914bb255598ebac4561fb962148"
+          "sha256": "98d6c7e904512e0048728c109bc280c8561dda70e5ff6522051451c1ca1ad595"
         },
         {
           "name": "unit_resistance",
@@ -627,12 +682,7 @@
         {
           "name": "widget_node",
           "rows": 3917,
-          "sha256": "147bd2390368d52ee8da2b9497dcbed8b1d36bbdd204bb8579401d6cb0f56251"
-        },
-        {
-          "name": "world_name",
-          "rows": 753,
-          "sha256": "a5341a4777830aafd961f89bf1a8dd53d9241a41bddcbb7f318b0303603b1400"
+          "sha256": "61c15170097b976667151030b386d5ac9449554aafeefd69aca7c2fdd8f1243e"
         }
       ]
     }

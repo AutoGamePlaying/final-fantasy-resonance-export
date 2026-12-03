@@ -1,5 +1,7 @@
 //! Raw DataTable area (`02_datatable`) `impl GameDb` queries.
 
+use std::borrow::Cow;
+
 use ffr_data::DataTableType;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -8,6 +10,8 @@ use serde_json::Value;
 use crate::db::GameDb;
 use crate::error::{DbError, Result};
 use crate::record::{decode_doc, query_doc_opt};
+
+const GAME_DATATABLE_PREFIX: &str = "/Game/Datatable/";
 
 /// Metadata for one raw exported DataTable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,8 +24,12 @@ pub struct DtTableInfo {
 }
 
 impl GameDb {
-    /// List tables whose relative paths start with `prefix`, ordered by path.
+    /// List tables whose canonical `/Game/Datatable/...` paths start with `prefix`, ordered by
+    /// path. Non-empty relative prefixes (without leading `/`) automatically get
+    /// `"/Game/Datatable/"` prepended.
     pub fn dt_tables(&self, prefix: &str) -> Result<Vec<DtTableInfo>> {
+        let normalized = normalize_dt_prefix(prefix);
+        let prefix = normalized.as_ref();
         self.with_conn(|conn| {
             let upper = prefix_upper_bound(prefix);
             let mut stmt = if upper.is_some() {
@@ -56,8 +64,10 @@ impl GameDb {
         })
     }
 
-    /// Fetch one raw row by relative table path and row name.
+    /// Fetch one raw row by DataTable path (`/Game/Datatable/...` or relative path) and row name.
     pub fn dt_row(&self, path: &str, row_name: &str) -> Result<Option<Value>> {
+        let normalized = normalize_dt_path(path);
+        let path = normalized.as_ref();
         self.with_conn(|conn| {
             query_doc_opt(
                 conn,
@@ -73,6 +83,8 @@ impl GameDb {
 
     /// Fetch all raw rows in a table as `(row_name, document)` pairs ordered by row name.
     pub fn dt_rows(&self, path: &str) -> Result<Vec<(String, Value)>> {
+        let normalized = normalize_dt_path(path);
+        let path = normalized.as_ref();
         self.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
@@ -105,10 +117,26 @@ impl GameDb {
 
     /// Fetch table metadata by `/Game/Datatable/...` UE object or package path.
     pub fn dt_table_by_ue_path(&self, ue_path: &str) -> Result<Option<DtTableInfo>> {
-        let Some(path) = ue_path_to_relative(ue_path) else {
+        let Some(path) = normalize_ue_datatable_path(ue_path) else {
             return Ok(None);
         };
         self.with_conn(|conn| table_by_path(conn, &path))
+    }
+}
+
+fn normalize_dt_prefix(prefix: &str) -> Cow<'_, str> {
+    if prefix.is_empty() || prefix.starts_with('/') {
+        Cow::Borrowed(prefix)
+    } else {
+        Cow::Owned(format!("{GAME_DATATABLE_PREFIX}{prefix}"))
+    }
+}
+
+fn normalize_dt_path(path: &str) -> Cow<'_, str> {
+    if path.starts_with('/') {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(format!("{GAME_DATATABLE_PREFIX}{path}"))
     }
 }
 
@@ -142,16 +170,17 @@ fn read_table_info(row: &Row<'_>) -> rusqlite::Result<DtTableInfo> {
     })
 }
 
-fn ue_path_to_relative(ue_path: &str) -> Option<String> {
-    let relative = ue_path.strip_prefix("/Game/Datatable/")?;
+fn normalize_ue_datatable_path(ue_path: &str) -> Option<String> {
+    let relative = ue_path.strip_prefix(GAME_DATATABLE_PREFIX)?;
     let mut segments: Vec<&str> = relative.split('/').collect();
     let last = segments.pop()?;
     let stem = last.split('.').next().unwrap_or(last);
     if stem.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
         return None;
     }
-    let mut path = segments.join("/");
-    if !path.is_empty() {
+    let mut path = String::from(GAME_DATATABLE_PREFIX);
+    if !segments.is_empty() {
+        path.push_str(&segments.join("/"));
         path.push('/');
     }
     path.push_str(stem);

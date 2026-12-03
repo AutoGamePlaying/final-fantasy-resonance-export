@@ -115,7 +115,7 @@ fn links_fixture_end_to_end_talk_npc_class_and_issues() {
     assert_eq!(zh_lines.len(), 3);
     assert_eq!(zh_lines[0].row_key, "Line_Z");
     assert_eq!(zh_lines[0].talk_id, Some(0));
-    assert_eq!(zh_lines[0].speaker, "テロップ");
+    assert_eq!(zh_lines[0].speaker.as_deref(), Some("テロップ"));
     assert_eq!(zh_lines[0].text.as_deref(), Some("第一章开场旁白第一句。"));
     assert_eq!(zh_lines[1].row_key, "Line_A");
     assert_eq!(zh_lines[1].talk_id, Some(1));
@@ -167,7 +167,7 @@ fn links_fixture_end_to_end_talk_npc_class_and_issues() {
         shop_npc
             .map_unit
             .as_ref()
-            .and_then(|m| m.primary_asset.as_deref()),
+            .and_then(|m| m.primary_asset_path.as_deref()),
         Some("/Game/Chara/Mock/npc1060")
     );
     assert_eq!(shop_npc.talk_events.len(), 1);
@@ -237,7 +237,7 @@ fn links_fixture_end_to_end_talk_npc_class_and_issues() {
         .expect("class_info BP_MockShopNpc")
         .expect("BP_MockShopNpc resolved");
     assert_eq!(
-        shop_cls.blueprint_id.as_deref(),
+        shop_cls.blueprint_path.as_deref(),
         Some("/Game/BP/Mock/BP_MockShopNpc")
     );
     assert!(shop_cls.blueprint.is_some());
@@ -270,11 +270,11 @@ fn links_fixture_end_to_end_talk_npc_class_and_issues() {
         .expect("class_info case-insensitive")
         .expect("BP_MockNpc resolved");
     assert_eq!(
-        npc_cls.ue_class_id.as_deref(),
+        npc_cls.ue_class_path.as_deref(),
         Some("/Game/BP/Mock/BP_MockNpc.BP_MockNpc_C")
     );
     assert_eq!(
-        npc_cls.blueprint_id.as_deref(),
+        npc_cls.blueprint_path.as_deref(),
         Some("/Game/BP/Mock/BP_MockNpc")
     );
     assert!(npc_cls.ue_class.is_some());
@@ -286,7 +286,7 @@ fn links_fixture_end_to_end_talk_npc_class_and_issues() {
         .expect("class_info CPP_MockUnit")
         .expect("CPP_MockUnit resolved");
     assert_eq!(
-        cpp_cls.ue_class_id.as_deref(),
+        cpp_cls.ue_class_path.as_deref(),
         Some("/Script/mucha.CPP_MockUnit")
     );
     assert!(cpp_cls.ue_class.is_some());
@@ -574,7 +574,10 @@ fn all_links_queries_use_indexes_without_full_table_scans() {
         LINK_AND_RELATED_TABLES,
     );
 
-    assert!(db.untranslated_talk_lines("zh-Hans").unwrap().is_empty());
+    // Fixture `Line_M` (`ST_MockStory|L3_UNTRANS`) is missing in non-native locres -> recorded.
+    let zh_untrans_lines = db.untranslated_talk_lines("zh-Hans").unwrap();
+    assert_eq!(zh_untrans_lines.len(), 1);
+    assert_eq!(zh_untrans_lines[0].text_key, "L3_UNTRANS");
     assert!(
         db.talk_line_untranslated_fields("/Game/Datatable/Event/Text/DT_MockStory_01", "1")
             .unwrap()

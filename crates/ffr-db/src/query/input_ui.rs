@@ -105,21 +105,21 @@ pub mod sql {
     pub const BLUEPRINT_COMPONENTS_BY_BP: &str = "\
         SELECT name, doc \
         FROM blueprint_component \
-        WHERE blueprint_id = ?1 \
+        WHERE blueprint_path = ?1 \
         ORDER BY name";
 
     pub const WIDGET_NODES_BY_BLUEPRINT: &str = "\
         SELECT name, doc \
         FROM widget_node \
-        WHERE blueprint_id = ?1 \
+        WHERE blueprint_path = ?1 \
         ORDER BY ord, name";
 
     pub const WIDGETS_USING_CLASS: &str = "\
-        SELECT w.blueprint_id, b.class_name, w.name, w.doc \
+        SELECT w.blueprint_path, b.class_name, w.name, w.doc \
         FROM widget_node w \
-        INNER JOIN blueprint b ON b.path = w.blueprint_id \
+        INNER JOIN blueprint b ON b.path = w.blueprint_path \
         WHERE w.class = ?1 \
-        ORDER BY w.blueprint_id, w.ord, w.name";
+        ORDER BY w.blueprint_path, w.ord, w.name";
 
     pub const DATA_ASSET_BY_PATH: &str = "SELECT doc FROM data_asset WHERE path = ?1";
     pub const DATA_ASSETS_BY_CLASS: &str = "\
@@ -148,7 +148,7 @@ pub struct ActionKeyBinding {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WidgetClassUsage {
     /// Package path of the Widget Blueprint that instantiates this widget.
-    pub blueprint_id: String,
+    pub blueprint_path: String,
     /// Class name of the Widget Blueprint that instantiates this widget.
     pub blueprint_class: String,
     /// The widget node itself.
@@ -747,9 +747,9 @@ fn query_widget_usages(conn: &Connection, class: &str) -> Result<Vec<WidgetClass
         .next()
         .map_err(|err| DbError::sqlite("读取 widget_node 使用记录", err))?
     {
-        let blueprint_id: String = row
+        let blueprint_path: String = row
             .get(0)
-            .map_err(|err| DbError::sqlite("读取 widget_node.blueprint_id", err))?;
+            .map_err(|err| DbError::sqlite("读取 widget_node.blueprint_path", err))?;
         let blueprint_class: String = row
             .get(1)
             .map_err(|err| DbError::sqlite("读取 blueprint.class_name", err))?;
@@ -760,9 +760,9 @@ fn query_widget_usages(conn: &Connection, class: &str) -> Result<Vec<WidgetClass
             .get(3)
             .map_err(|err| DbError::sqlite("读取 widget_node.doc", err))?;
         let node: WidgetNode =
-            decode_doc("widget_node", format!("{blueprint_id}:{name}"), &doc_raw)?;
+            decode_doc("widget_node", format!("{blueprint_path}:{name}"), &doc_raw)?;
         out.push(WidgetClassUsage {
-            blueprint_id,
+            blueprint_path,
             blueprint_class,
             node,
         });

@@ -4,9 +4,9 @@ CREATE UNIQUE INDEX idx_map_level_name ON map(level_name);
 CREATE INDEX idx_map_group_id ON map(group_id);
 CREATE INDEX idx_map_island ON map(island);
 CREATE INDEX idx_map_region_id ON map(region_id);
-CREATE INDEX idx_map_name_ja ON map(name_ja);
-CREATE INDEX idx_map_name_en ON map(name_en);
-CREATE INDEX idx_map_name_zh ON map(name_zh);
+CREATE INDEX idx_map_name_ja ON map(name_ja, id) WHERE name_ja IS NOT NULL;
+CREATE INDEX idx_map_name_en_nocase ON map(name_en COLLATE NOCASE, id) WHERE name_en IS NOT NULL;
+CREATE INDEX idx_map_name_zh ON map(name_zh, id) WHERE name_zh IS NOT NULL;
 CREATE INDEX idx_map_name_key ON map(name_ns, name_key);
 CREATE INDEX idx_map_map_type ON map(map_type);
 CREATE INDEX idx_map_danger_level ON map(danger_level);
@@ -31,9 +31,9 @@ CREATE INDEX idx_treasure_box_map_id ON treasure_box(map_id);
 CREATE INDEX idx_treasure_box_item_id ON treasure_box(item_id, map_id, id);
 
 CREATE INDEX idx_item_category ON item(category);
-CREATE INDEX idx_item_name_ja ON item(name_ja);
-CREATE INDEX idx_item_name_en ON item(name_en);
-CREATE INDEX idx_item_name_zh ON item(name_zh);
+CREATE INDEX idx_item_name_ja ON item(name_ja, id) WHERE name_ja IS NOT NULL;
+CREATE INDEX idx_item_name_en_nocase ON item(name_en COLLATE NOCASE, id) WHERE name_en IS NOT NULL;
+CREATE INDEX idx_item_name_zh ON item(name_zh, id) WHERE name_zh IS NOT NULL;
 CREATE INDEX idx_item_name_key ON item(name_ns, name_key);
 CREATE INDEX idx_item_buying_price ON item(buying_price);
 
@@ -82,10 +82,6 @@ CREATE INDEX idx_playable_unit_name_zh ON playable_unit(name_zh);
 
 CREATE INDEX idx_item_drop_item_id ON item_drop(item_id, unit_id, drop_kind);
 CREATE INDEX idx_item_drop_unit_id ON item_drop(unit_id);
-
-CREATE INDEX idx_world_name_ja ON world_name(entity_kind, ja, entity_id) WHERE ja IS NOT NULL;
-CREATE INDEX idx_world_name_en_lower ON world_name(entity_kind, en_lower, entity_id) WHERE en_lower IS NOT NULL;
-CREATE INDEX idx_world_name_zh ON world_name(entity_kind, zh, entity_id) WHERE zh IS NOT NULL;
 
 CREATE INDEX idx_map_untranslated_lang ON map_untranslated(lang, map_id, field);
 CREATE INDEX idx_island_untranslated_lang ON island_untranslated(lang, island_type, field);

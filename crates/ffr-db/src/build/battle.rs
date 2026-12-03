@@ -14,8 +14,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use ffr_data::battle::{
-    BattleData, COMMAND_SKILL_DATA_TABLE, EnemyChapterIndex, UNIT_AI_PARAMETER_TABLE,
-    UNIT_PARAMETER_TABLE, parse_encounter_pool,
+    BattleData, COMMAND_SKILL_DATA_TABLE, EnemyChapterIndex, EnemyChapterSourceKind,
+    UNIT_AI_PARAMETER_TABLE, UNIT_PARAMETER_TABLE, parse_encounter_pool,
 };
 use ffr_data::{
     DEFAULT_LOCRES_LANGUAGES, DataError, DataStore, FTextValue, MODEL_LANGUAGE, NATIVE_LANGUAGE,
@@ -25,7 +25,10 @@ use ffr_data::{
 use rusqlite::params;
 use serde_json::Value;
 
-use crate::build::{ImportCtx, StageStats, format_untranslated_table_counts, relative_label_under};
+use crate::build::{
+    ImportCtx, StageStats, UePathLookup, canonicalize_ue_path, ensure_datatable_ue_path,
+    format_untranslated_table_counts, load_table_path_lookup, relative_label_under,
+};
 use crate::error::{DbError, Result};
 use crate::query::battle::{
     element_to_db, enemy_chapter_source_kind_to_db, resistance_to_db, skill_attr_to_db,
@@ -66,6 +69,7 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
     let unit_ids: BTreeSet<i64> = battle.units.iter().map(|u| u.id).collect();
     let skill_ids: BTreeSet<i64> = battle.skills.iter().map(|s| s.id).collect();
     let battle_group_ids: BTreeSet<i64> = battle.battle_groups.iter().map(|g| g.id).collect();
+    let dt_lookup = load_table_path_lookup(ctx.tx(), "dt_table", "path")?;
 
     let mut total_rows: u64 = 0;
     let mut unit_untrans: BTreeMap<String, u64> = BTreeMap::new();
@@ -119,7 +123,7 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
     total_rows += import_battle_groups(ctx, &battle, &unit_ids)?;
 
     // 5. Regional & root encounter pool entries.
-    total_rows += import_encounters(ctx, store, &battle_group_ids)?;
+    total_rows += import_encounters(ctx, store, &battle_group_ids, &dt_lookup)?;
 
     // 6. Unit AI profiles.
     total_rows += import_unit_ai(ctx, &battle, &unit_ids)?;
@@ -138,7 +142,7 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
     total_rows += import_battle_param(ctx, &battle)?;
 
     // 9. Derived Enemy <-> Chapter mapping via EnemyChapterIndex.
-    total_rows += import_enemy_chapters(ctx, store, &battle)?;
+    total_rows += import_enemy_chapters(ctx, store, &battle, &dt_lookup)?;
 
     ctx.record_dir_source(
         store.export_root(),
@@ -174,12 +178,11 @@ fn import_units(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )
         .map_err(|err| DbError::sqlite("准备写入 unit 表", err))?;
-    let mut name_stmt = tx
-        .prepare_cached("INSERT INTO unit_name (unit_id, ja, en, zh) VALUES (?1, ?2, ?3, ?4)")
-        .map_err(|err| DbError::sqlite("准备写入 unit_name 表", err))?;
     let mut fts_stmt = tx
-        .prepare_cached("INSERT INTO unit_name_fts (rowid, ja, en, zh) VALUES (?1, ?2, ?3, ?4)")
-        .map_err(|err| DbError::sqlite("准备写入 unit_name_fts 表", err))?;
+        .prepare_cached(
+            "INSERT INTO unit_fts (rowid, name_ja, name_en, name_zh) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|err| DbError::sqlite("准备写入 unit_fts 表", err))?;
     let mut res_stmt = tx
         .prepare_cached(
             "INSERT INTO unit_resistance (unit_id, element, resistance) VALUES (?1, ?2, ?3)",
@@ -220,15 +223,9 @@ fn import_units(
             .map_err(|err| DbError::sqlite(format!("写入 unit 主键 {}", unit.id), err))?;
         rows += 1;
 
-        if name_ja.is_some() || name_en.is_some() || name_zh.is_some() {
-            name_stmt
-                .execute(params![unit.id, name_ja, name_en, name_zh])
-                .map_err(|err| DbError::sqlite(format!("写入 unit_name ({})", unit.id), err))?;
-            fts_stmt
-                .execute(params![unit.id, name_ja, name_en, name_zh])
-                .map_err(|err| DbError::sqlite(format!("写入 unit_name_fts ({})", unit.id), err))?;
-            rows += 1;
-        }
+        fts_stmt
+            .execute(params![unit.id, name_ja, name_en, name_zh])
+            .map_err(|err| DbError::sqlite(format!("写入 unit_fts ({})", unit.id), err))?;
 
         let mut fields: Vec<(String, &FTextValue)> = vec![
             ("description".to_owned(), &unit.description),
@@ -281,12 +278,11 @@ fn import_skills(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         )
         .map_err(|err| DbError::sqlite("准备写入 skill 表", err))?;
-    let mut name_stmt = tx
-        .prepare_cached("INSERT INTO skill_name (skill_id, ja, en, zh) VALUES (?1, ?2, ?3, ?4)")
-        .map_err(|err| DbError::sqlite("准备写入 skill_name 表", err))?;
     let mut fts_stmt = tx
-        .prepare_cached("INSERT INTO skill_name_fts (rowid, ja, en, zh) VALUES (?1, ?2, ?3, ?4)")
-        .map_err(|err| DbError::sqlite("准备写入 skill_name_fts 表", err))?;
+        .prepare_cached(
+            "INSERT INTO skill_fts (rowid, name_ja, name_en, name_zh) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .map_err(|err| DbError::sqlite("准备写入 skill_fts 表", err))?;
     let mut untrans_stmt = tx
         .prepare_cached(
             "INSERT INTO skill_untranslated (skill_id, field, lang, text_ns, text_key, value) \
@@ -324,17 +320,9 @@ fn import_skills(
             .map_err(|err| DbError::sqlite(format!("写入 skill 主键 {}", skill.id), err))?;
         rows += 1;
 
-        if name_ja.is_some() || name_en.is_some() || name_zh.is_some() {
-            name_stmt
-                .execute(params![skill.id, name_ja, name_en, name_zh])
-                .map_err(|err| DbError::sqlite(format!("写入 skill_name ({})", skill.id), err))?;
-            fts_stmt
-                .execute(params![skill.id, name_ja, name_en, name_zh])
-                .map_err(|err| {
-                    DbError::sqlite(format!("写入 skill_name_fts ({})", skill.id), err)
-                })?;
-            rows += 1;
-        }
+        fts_stmt
+            .execute(params![skill.id, name_ja, name_en, name_zh])
+            .map_err(|err| DbError::sqlite(format!("写入 skill_fts ({})", skill.id), err))?;
 
         let fields = [
             ("description".to_owned(), &skill.description),
@@ -546,18 +534,37 @@ fn import_encounters(
     ctx: &ImportCtx<'_>,
     store: &DataStore,
     battle_group_ids: &BTreeSet<i64>,
+    dt_lookup: &UePathLookup<()>,
 ) -> Result<u64> {
     let encount_root = datatable_dir(store.export_root()).join("Encount");
     if !encount_root.is_dir() {
         return Ok(0);
     }
 
-    let mut pool_files: Vec<(Option<String>, String, PathBuf)> = Vec::new();
+    struct EncounterPoolFile {
+        pool_path: String,
+        pool_path_raw: Option<String>,
+        region: Option<String>,
+        rel_pool_path: String,
+        file_path: PathBuf,
+    }
+
+    let mut pool_files: Vec<EncounterPoolFile> = Vec::new();
     for file_path in sorted_json_files(&encount_root)? {
         let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        pool_files.push((None, format!("Encount/{stem}"), file_path));
+        let rel = format!("Encount/{stem}");
+        let raw_full = ensure_datatable_ue_path(&rel);
+        let (canonical, raw_opt) =
+            canonicalize_ue_path(&raw_full, Some(dt_lookup), ctx.canonical_asset_packages());
+        pool_files.push(EncounterPoolFile {
+            pool_path: canonical,
+            pool_path_raw: raw_opt,
+            region: None,
+            rel_pool_path: rel,
+            file_path,
+        });
     }
     for region_dir in sorted_subdirs(&encount_root)? {
         let Some(region) = region_dir.file_name().and_then(|s| s.to_str()) else {
@@ -570,27 +577,40 @@ fn import_encounters(
             let Some(stem) = file_path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            pool_files.push((
-                Some(region.to_owned()),
-                format!("Encount/{region}/{stem}"),
+            let rel = format!("Encount/{region}/{stem}");
+            let raw_full = ensure_datatable_ue_path(&rel);
+            let (canonical, raw_opt) =
+                canonicalize_ue_path(&raw_full, Some(dt_lookup), ctx.canonical_asset_packages());
+            pool_files.push(EncounterPoolFile {
+                pool_path: canonical,
+                pool_path_raw: raw_opt,
+                region: Some(region.to_owned()),
+                rel_pool_path: rel,
                 file_path,
-            ));
+            });
         }
     }
-    pool_files.sort_by(|a, b| a.1.cmp(&b.1));
+    pool_files.sort_by(|a, b| a.pool_path.cmp(&b.pool_path));
 
     let mut stmt = ctx
         .tx()
         .prepare_cached(
             "INSERT INTO encounter (\
-                pool_path, region, row_key, battle_group_id, encount_ratio, doc\
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                pool_path, pool_path_raw, region, row_key, battle_group_id, encount_ratio, doc\
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .map_err(|err| DbError::sqlite("准备写入 encounter 表", err))?;
 
     let mut rows: u64 = 0;
-    for (region, pool_path, file_path) in pool_files {
-        let table = store.data_table(&pool_path)?;
+    for EncounterPoolFile {
+        pool_path,
+        pool_path_raw,
+        region,
+        rel_pool_path,
+        file_path,
+    } in pool_files
+    {
+        let table = store.data_table(&rel_pool_path)?;
         if table.row_struct != "ENCOUNT_GROUP_DATA" {
             continue;
         }
@@ -615,6 +635,7 @@ fn import_encounters(
             )?;
             stmt.execute(params![
                 pool_path,
+                pool_path_raw,
                 region,
                 entry.row_key,
                 entry.battle_group_id,
@@ -1053,6 +1074,7 @@ fn import_enemy_chapters(
     ctx: &ImportCtx<'_>,
     store: &DataStore,
     battle: &BattleData,
+    dt_lookup: &UePathLookup<()>,
 ) -> Result<u64> {
     let index = match EnemyChapterIndex::from_store_with_battle(store, battle) {
         Ok(index) => index,
@@ -1068,17 +1090,36 @@ fn import_enemy_chapters(
         Err(err) => return Err(err.into()),
     };
 
-    let mut chapter_rows: BTreeSet<(i64, i64, &'static str, i64, String)> = BTreeSet::new();
+    let mut chapter_rows: BTreeMap<(i64, i64, &'static str, i64, String), Option<String>> =
+        BTreeMap::new();
     for ch in index.chapters() {
         for &uid in index.enemies_in_chapter(ch) {
             for src in index.sources_for_enemy(uid) {
-                chapter_rows.insert((
+                let (canonical_ref, raw_ref) = match src.kind {
+                    EnemyChapterSourceKind::TrapTreasureBox => (src.source_ref.clone(), None),
+                    _ => {
+                        let full = ensure_datatable_ue_path(&src.source_ref);
+                        canonicalize_ue_path(&full, Some(dt_lookup), ctx.canonical_asset_packages())
+                    }
+                };
+                let key = (
                     uid,
                     src.chapter_no,
                     enemy_chapter_source_kind_to_db(src.kind),
                     src.battle_group_id,
-                    src.source_ref.clone(),
-                ));
+                    canonical_ref,
+                );
+                chapter_rows
+                    .entry(key)
+                    .and_modify(|existing| match (existing.as_deref(), raw_ref.as_deref()) {
+                        (None, _) => {}
+                        (_, None) => *existing = None,
+                        (Some(cur), Some(cand)) if cand < cur => {
+                            *existing = Some(cand.to_owned());
+                        }
+                        _ => {}
+                    })
+                    .or_insert(raw_ref);
             }
         }
     }
@@ -1086,19 +1127,23 @@ fn import_enemy_chapters(
     let mut stmt = ctx
         .tx()
         .prepare_cached(
-            "INSERT INTO enemy_chapter (unit_id, chapter_no, source, battle_group_id, source_ref) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO enemy_chapter \
+             (unit_id, chapter_no, source, battle_group_id, source_ref, source_ref_raw) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
         .map_err(|err| DbError::sqlite("准备写入 enemy_chapter 表", err))?;
 
     let mut rows: u64 = 0;
-    for (unit_id, chapter_no, source_kind, battle_group_id, source_ref) in chapter_rows {
+    for ((unit_id, chapter_no, source_kind, battle_group_id, source_ref), source_ref_raw) in
+        chapter_rows
+    {
         stmt.execute(params![
             unit_id,
             chapter_no,
             source_kind,
             battle_group_id,
             source_ref,
+            source_ref_raw,
         ])
         .map_err(|err| {
             DbError::sqlite(

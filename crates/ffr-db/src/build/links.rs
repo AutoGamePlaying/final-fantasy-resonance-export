@@ -14,19 +14,24 @@
 //! `stage_report.note`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use ffr_data::assets::level::{LevelObject, LevelObjectData};
+use ffr_data::events::CHAT_EVENT_DATA_TABLE;
 use ffr_data::playable::MAP_UNIT_ASSET_TABLE;
 use ffr_data::world::{
     TALK_EVENT_DATA_TABLE, is_developer_asset_path, load_ordered_datatable_rows,
     normalize_ue_asset_path, parse_talk_event_row, parse_talk_lines_ordered,
-    talk_table_relative_path,
 };
-use ffr_data::{datatable_relative_path_to_json, normalize_row_struct_name};
+use ffr_data::{datatable_dir, normalize_row_struct_name};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-use crate::build::{ImportCtx, StageStats, UePathLookup, format_untranslated_table_counts};
+use crate::build::datatable::{json_files_under, relative_table_path};
+use crate::build::{
+    ImportCtx, StageStats, UePathLookup, canonicalize_ue_path, ensure_datatable_ue_path,
+    format_untranslated_table_counts, load_table_path_lookup,
+};
 use crate::error::{DbError, Result};
 use crate::query::links::{MapUnit, MapUnitAnimationAsset};
 use crate::record::encode_doc;
@@ -43,7 +48,13 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
     dt_lookup.record_collisions(ctx)?;
 
     // 1. Talk events, next-event edges, dialogue lines, and level_object -> talk links.
-    match import_talk_chain(ctx, &dt_lookup, &text_untranslated, &mut skipped_parts)? {
+    match import_talk_chain(
+        ctx,
+        &dt_lookup,
+        &non_native_langs,
+        &text_untranslated,
+        &mut skipped_parts,
+    )? {
         Some(stats) => {
             any_subpass_ran = true;
             total_rows = total_rows.saturating_add(stats.total_rows());
@@ -131,11 +142,13 @@ impl TalkImportStats {
 fn import_talk_chain(
     ctx: &mut ImportCtx<'_>,
     dt_lookup: &UePathLookup<i64>,
+    non_native_langs: &[String],
     text_untranslated: &UntranslatedByKey,
     skipped_parts: &mut Vec<String>,
 ) -> Result<Option<TalkImportStats>> {
     let tx = ctx.tx();
-    let Some(talk_table_id) = dt_lookup.get(TALK_EVENT_DATA_TABLE).copied() else {
+    let talk_event_dt_path = ensure_datatable_ue_path(TALK_EVENT_DATA_TABLE);
+    let Some(talk_table_id) = dt_lookup.get(&talk_event_dt_path).copied() else {
         return Ok(None);
     };
 
@@ -172,8 +185,14 @@ fn import_talk_chain(
         skipped_parts.push("对话字符串表命名空间（string_table 表为空，改用路径推断）".to_owned());
     }
 
+    // Build a case-insensitive map of on-disk DataTable JSON files so Linux builds preserve
+    // original JSON row order even when canonical UE package casing differs from disk path casing.
+    let disk_table_files = build_disk_datatable_lookup(ctx)?;
+
     let known_talk_ids: BTreeSet<String> = events.iter().map(|e| e.id.clone()).collect();
-    let mut referenced_talk_tables: BTreeSet<(String, String, i64)> = BTreeSet::new();
+    // Map `(canonical_table_path, table_id) -> table_path_raw` (None if any event matched canonical,
+    // else the lexicographically smallest non-canonical reference spelling).
+    let mut referenced_talk_tables: BTreeMap<(String, i64), Option<String>> = BTreeMap::new();
     let mut talk_event_rows: u64 = 0;
     let mut talk_next_rows: u64 = 0;
 
@@ -181,8 +200,9 @@ fn import_talk_chain(
         let mut insert_event = tx
             .prepare_cached(
                 "INSERT INTO talk_event \
-                 (id, event_type, sequence_path, sequence_id, talk_table_path, is_skip_confirm, encount_group_id, doc) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (id, event_type, sequence_path, sequence_path_raw, sequence_id, \
+                  talk_table_path, talk_table_path_raw, is_skip_confirm, encount_group_id, doc) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )
             .map_err(|err| DbError::sqlite("准备写入 talk_event", err))?;
 
@@ -194,38 +214,65 @@ fn import_talk_chain(
             )
             .map_err(|err| DbError::sqlite("准备写入 talk_event_next", err))?;
 
-        for event in &events {
-            let sequence_id = match event.event_sequence_path.as_deref() {
-                Some(seq_path) if has_sequences => {
-                    let resolved = seq_lookup.get(seq_path).copied();
-                    if resolved.is_none() {
-                        let detail = if is_developer_asset_path(seq_path) {
+        for event in &mut events {
+            let mut sequence_path_raw: Option<String> = None;
+            let sequence_id = match event.event_sequence_path.clone() {
+                Some(seq_path) if has_sequences => match seq_lookup.get_entry(&seq_path) {
+                    Some((canonical, &sid)) => {
+                        if canonical != seq_path {
+                            sequence_path_raw = Some(seq_path);
+                            event.event_sequence_path = Some(canonical.to_owned());
+                        }
+                        Some(sid)
+                    }
+                    None => {
+                        let detail = if is_developer_asset_path(&seq_path) {
                             format!("对话事件引用了开发者测试过场（未导出）：{seq_path}")
                         } else {
                             format!("对话事件引用的过场不在 sequence 表中：{seq_path}")
                         };
                         ctx.record_issue("dangling_talk_sequence", &event.id, &detail)?;
+                        None
                     }
-                    resolved
+                },
+                Some(seq_path) => {
+                    if let Some(canonical) = ctx.canonical_asset_package(&seq_path)
+                        && canonical != seq_path
+                    {
+                        sequence_path_raw = Some(seq_path);
+                        event.event_sequence_path = Some(canonical.to_owned());
+                    }
+                    None
                 }
-                _ => None,
+                None => None,
             };
 
-            if let Some(table_path) = event.talk_table_path.as_deref() {
-                let matched_dt = talk_table_relative_path(table_path).and_then(|rel| {
-                    dt_lookup
-                        .get_entry(&rel)
-                        .map(|(canonical_rel, &tid)| (canonical_rel.to_owned(), tid))
-                });
-                match matched_dt {
-                    Some((rel, table_id)) => {
-                        referenced_talk_tables.insert((table_path.to_owned(), rel, table_id));
+            let mut talk_table_path_raw: Option<String> = None;
+            if let Some(raw_table_path) = event.talk_table_path.clone() {
+                match dt_lookup.get_entry(&raw_table_path) {
+                    Some((canonical_path, &table_id)) => {
+                        let raw_diff = (canonical_path != raw_table_path).then_some(raw_table_path);
+                        talk_table_path_raw = raw_diff.clone();
+                        event.talk_table_path = Some(canonical_path.to_owned());
+                        referenced_talk_tables
+                            .entry((canonical_path.to_owned(), table_id))
+                            .and_modify(|existing| {
+                                match (existing.as_deref(), raw_diff.as_deref()) {
+                                    (None, _) => {}
+                                    (_, None) => *existing = None,
+                                    (Some(cur), Some(cand)) if cand < cur => {
+                                        *existing = Some(cand.to_owned());
+                                    }
+                                    _ => {}
+                                }
+                            })
+                            .or_insert(raw_diff);
                     }
                     None => {
-                        let detail = if is_developer_asset_path(table_path) {
-                            format!("对话事件引用了开发者测试对话表（未导出）：{table_path}")
+                        let detail = if is_developer_asset_path(&raw_table_path) {
+                            format!("对话事件引用了开发者测试对话表（未导出）：{raw_table_path}")
                         } else {
-                            format!("对话事件引用的对话表不在 dt_table 中：{table_path}")
+                            format!("对话事件引用的对话表不在 dt_table 中：{raw_table_path}")
                         };
                         ctx.record_issue("dangling_talk_table", &event.id, &detail)?;
                     }
@@ -243,14 +290,16 @@ fn import_talk_chain(
                 )?;
             }
 
-            let doc = encode_doc("talk_event", &event.id, event)?;
+            let doc = encode_doc("talk_event", &event.id, &*event)?;
             insert_event
                 .execute(params![
                     event.id,
                     event.event_type,
                     event.event_sequence_path,
+                    sequence_path_raw,
                     sequence_id,
                     event.talk_table_path,
+                    talk_table_path_raw,
                     i64::from(event.is_skip_confirm),
                     event.encount_group_id,
                     doc,
@@ -263,12 +312,15 @@ fn import_talk_chain(
             for branch in &event.choice_branches {
                 for tr in &branch.events {
                     if !known_talk_ids.contains(&tr.event_id) {
+                        let idx_label = branch
+                            .index
+                            .map_or_else(|| "无".to_owned(), |i| i.to_string());
                         ctx.record_issue(
                             "dangling_talk_next",
                             &event.id,
                             &format!(
                                 "分支 {} 事件目标 {} 不存在于 talk_event 表",
-                                branch.index, tr.event_id
+                                idx_label, tr.event_id
                             ),
                         )?;
                     }
@@ -332,8 +384,9 @@ fn import_talk_chain(
         let mut insert_line = tx
             .prepare_cached(
                 "INSERT INTO talk_line \
-                 (table_path, row, ord, talk_id, speaker, emotion, text_ns, text_key, voice, doc) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 (table_path, table_path_raw, row, ord, talk_id, speaker, emotion, \
+                  text_ns, text_key, voice, doc) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )
             .map_err(|err| DbError::sqlite("准备写入 talk_line", err))?;
         let mut insert_line_untrans = tx
@@ -344,12 +397,19 @@ fn import_talk_chain(
             )
             .map_err(|err| DbError::sqlite("准备写入 talk_line_untranslated", err))?;
 
-        for (ue_path, rel_path, table_id) in &referenced_talk_tables {
-            let ordered_rows = load_talk_table_rows_ordered(ctx, rel_path, *table_id)?;
-            let mut lines =
-                parse_talk_lines_ordered(ue_path, &ordered_rows, rel_path, |table_id_str| {
-                    string_table_ns.get(table_id_str).cloned()
-                })?;
+        for ((canonical_table_path, table_id), table_path_raw) in &referenced_talk_tables {
+            let ordered_rows = load_talk_table_rows_ordered(
+                ctx,
+                &disk_table_files,
+                canonical_table_path,
+                *table_id,
+            )?;
+            let mut lines = parse_talk_lines_ordered(
+                canonical_table_path,
+                &ordered_rows,
+                canonical_table_path,
+                |table_id_str| string_table_ns.get(table_id_str).cloned(),
+            )?;
             lines.sort_by(|a, b| a.row_key.cmp(&b.row_key));
             for line in lines {
                 let doc = encode_doc(
@@ -360,6 +420,7 @@ fn import_talk_chain(
                 insert_line
                     .execute(params![
                         line.table_path,
+                        table_path_raw,
                         line.row_key,
                         i64::try_from(line.ord).unwrap_or(i64::MAX),
                         line.talk_id,
@@ -378,40 +439,58 @@ fn import_talk_chain(
                     })?;
                 talk_line_rows += 1;
 
+                let mut pending_untrans: BTreeMap<String, (String, String, String)> =
+                    BTreeMap::new();
                 if let (Some(ns), Some(key)) = (&line.text_ns, &line.text_key)
                     && let Some(entries) = text_untranslated.get(&(ns.clone(), key.clone()))
                 {
                     for (lang, value) in entries {
-                        insert_line_untrans
-                            .execute(params![
-                                line.table_path,
-                                line.row_key,
-                                "text",
-                                lang,
-                                ns,
-                                key,
-                                value,
-                            ])
-                            .map_err(|err| {
-                                DbError::sqlite(
-                                    format!(
-                                        "写入 talk_line_untranslated ({}:{}, {lang})",
-                                        line.table_path, line.row_key
-                                    ),
-                                    err,
-                                )
-                            })?;
-                        *talk_line_untrans_by_lang.entry(lang.clone()).or_insert(0) += 1;
-                        talk_line_untrans_rows += 1;
+                        pending_untrans
+                            .insert(lang.clone(), (ns.clone(), key.clone(), value.clone()));
                     }
+                }
+                if let Some(store) = ctx.data_store() {
+                    let resolver = store.text_resolver();
+                    for lang in non_native_langs {
+                        if !pending_untrans.contains_key(lang)
+                            && let Some((ns, key, value, _reason)) =
+                                resolver.untranslated_entry(&line.content, lang)
+                        {
+                            pending_untrans.insert(lang.clone(), (ns, key, value));
+                        }
+                    }
+                }
+                for (lang, (ns, key, value)) in pending_untrans {
+                    insert_line_untrans
+                        .execute(params![
+                            line.table_path,
+                            line.row_key,
+                            "text",
+                            lang,
+                            ns,
+                            key,
+                            value,
+                        ])
+                        .map_err(|err| {
+                            DbError::sqlite(
+                                format!(
+                                    "写入 talk_line_untranslated ({}:{}, {lang})",
+                                    line.table_path, line.row_key
+                                ),
+                                err,
+                            )
+                        })?;
+                    *talk_line_untrans_by_lang.entry(lang).or_insert(0) += 1;
+                    talk_line_untrans_rows += 1;
                 }
             }
         }
     }
 
-    // Link level objects -> talk events (`level_object_talk`).
+    // Link level objects -> talk/chat events (`level_object_talk`).
+    let known_chat_ids = load_known_chat_event_ids(tx, dt_lookup)?;
     let level_object_talk_rows = if table_has_rows(tx, "level_object")? {
-        import_level_object_talk_links(ctx, &known_talk_ids)?
+        import_level_object_talk_links(ctx, &known_talk_ids, &known_chat_ids)?
     } else {
         skipped_parts.push("关卡对象对话关联（level_object 表为空）".to_owned());
         0
@@ -427,16 +506,33 @@ fn import_talk_chain(
     }))
 }
 
+fn build_disk_datatable_lookup(ctx: &ImportCtx<'_>) -> Result<UePathLookup<PathBuf>> {
+    let mut lookup = UePathLookup::new();
+    let Some(store) = ctx.data_store() else {
+        return Ok(lookup);
+    };
+    let root = datatable_dir(store.export_root());
+    if !root.is_dir() {
+        return Ok(lookup);
+    }
+    for file in json_files_under(&root)? {
+        if let Some(rel) = relative_table_path(&root, &file) {
+            lookup.insert(ensure_datatable_ue_path(&rel), file);
+        }
+    }
+    Ok(lookup)
+}
+
 fn load_talk_table_rows_ordered(
     ctx: &ImportCtx<'_>,
-    rel_path: &str,
+    disk_table_files: &UePathLookup<PathBuf>,
+    canonical_table_path: &str,
     table_id: i64,
 ) -> Result<Vec<(String, Value)>> {
-    if let Some(store) = ctx.data_store()
-        && let Some(json_path) = datatable_relative_path_to_json(rel_path, store.export_root())
+    if let Some(json_path) = disk_table_files.get(canonical_table_path)
         && json_path.is_file()
     {
-        let ordered = load_ordered_datatable_rows(&json_path)?;
+        let ordered = load_ordered_datatable_rows(json_path)?;
         return Ok(ordered.rows);
     }
 
@@ -446,7 +542,7 @@ fn load_talk_table_rows_ordered(
         let val: Value =
             serde_json::from_str(&raw_doc).map_err(|source| DbError::DocDeserialize {
                 table: "dt_row".to_owned(),
-                key: format!("{rel_path}/{row_name}"),
+                key: format!("{canonical_table_path}/{row_name}"),
                 source,
             })?;
         out.push((row_name, val));
@@ -457,6 +553,7 @@ fn load_talk_table_rows_ordered(
 fn import_level_object_talk_links(
     ctx: &ImportCtx<'_>,
     known_talk_ids: &BTreeSet<String>,
+    known_chat_ids: &BTreeSet<String>,
 ) -> Result<u64> {
     let tx = ctx.tx();
     let mut objects: Vec<(i64, String)> = Vec::new();
@@ -509,12 +606,12 @@ fn import_level_object_talk_links(
             if deduped.contains_key(&event_id) {
                 continue;
             }
-            if !known_talk_ids.contains(&event_id) {
+            if !known_talk_ids.contains(&event_id) && !known_chat_ids.contains(&event_id) {
                 ctx.record_issue(
                     "dangling_talk_event",
                     &format!("{}:{}", obj.level_name, obj.actor_name),
                     &format!(
-                        "关卡对象（level_object={}，kind={}）引用的事件编号 {} 不存在于 talk_event 表",
+                        "关卡对象（level_object={}，kind={}）引用的事件编号 {} 不存在于 talk_event 和 chat_event 表",
                         lo_id,
                         obj.kind.as_str(),
                         event_id
@@ -606,14 +703,17 @@ fn import_map_units(
     skipped_parts: &mut Vec<String>,
 ) -> Result<Option<MapUnitImportStats>> {
     let tx = ctx.tx();
-    let Some(table_id) = dt_lookup.get(MAP_UNIT_ASSET_TABLE).copied() else {
+    let map_unit_dt_path = ensure_datatable_ue_path(MAP_UNIT_ASSET_TABLE);
+    let Some(table_id) = dt_lookup.get(&map_unit_dt_path).copied() else {
         return Ok(None);
     };
 
     let playable_names = load_playable_unit_names(tx)?;
+    let asset_lookup = load_table_path_lookup(tx, "asset", "package_name")?;
+    let asset_opt = (!asset_lookup.is_empty()).then_some(&asset_lookup);
     let raw_rows = load_dt_rows(tx, table_id)?;
 
-    let mut units_by_id: BTreeMap<i64, MapUnit> = BTreeMap::new();
+    let mut units_by_id: BTreeMap<i64, (MapUnit, Option<String>)> = BTreeMap::new();
     for (row_key, raw_doc) in &raw_rows {
         let val: Value =
             serde_json::from_str(raw_doc).map_err(|source| DbError::DocDeserialize {
@@ -634,7 +734,15 @@ fn import_map_units(
         };
 
         let animations = parse_map_unit_animations(obj.get("animationAssetList"));
-        let primary_asset = animations.iter().find_map(|a| a.ss6_project.clone());
+        let (primary_asset_path, primary_asset_path_raw) =
+            match animations.iter().find_map(|a| a.ss6_project.clone()) {
+                Some(raw) => {
+                    let (canon, raw_diff) =
+                        canonicalize_ue_path(&raw, asset_opt, ctx.canonical_asset_packages());
+                    (Some(canon), raw_diff)
+                }
+                None => (None, None),
+            };
         let footstep = obj
             .get("Footstep")
             .and_then(Value::as_str)
@@ -650,21 +758,24 @@ fn import_map_units(
 
         units_by_id.insert(
             id,
-            MapUnit {
-                id,
-                row_key: row_key.clone(),
-                name: row_key.clone(),
-                name_ns,
-                name_key,
-                name_ja,
-                name_en,
-                name_zh,
-                primary_asset,
-                animations,
-                footstep,
-                shadow_scale,
-                specular_scale,
-            },
+            (
+                MapUnit {
+                    id,
+                    row_key: row_key.clone(),
+                    name: row_key.clone(),
+                    name_ns,
+                    name_key,
+                    name_ja,
+                    name_en,
+                    name_zh,
+                    primary_asset_path,
+                    animations,
+                    footstep,
+                    shadow_scale,
+                    specular_scale,
+                },
+                primary_asset_path_raw,
+            ),
         );
     }
 
@@ -677,8 +788,9 @@ fn import_map_units(
         let mut insert_stmt = tx
             .prepare_cached(
                 "INSERT INTO map_unit \
-                 (id, row_key, name, name_ns, name_key, name_ja, name_en, name_zh, primary_asset, doc) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 (id, row_key, name, name_ns, name_key, name_ja, name_en, name_zh, \
+                  primary_asset_path, primary_asset_path_raw, doc) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )
             .map_err(|err| DbError::sqlite("准备写入 map_unit", err))?;
         let mut insert_untrans = tx
@@ -689,7 +801,7 @@ fn import_map_units(
             )
             .map_err(|err| DbError::sqlite("准备写入 map_unit_untranslated", err))?;
 
-        for unit in units_by_id.values() {
+        for (unit, primary_asset_path_raw) in units_by_id.values() {
             let doc = encode_doc("map_unit", unit.id, unit)?;
             insert_stmt
                 .execute(params![
@@ -701,7 +813,8 @@ fn import_map_units(
                     unit.name_ja,
                     unit.name_en,
                     unit.name_zh,
-                    unit.primary_asset,
+                    unit.primary_asset_path,
+                    primary_asset_path_raw,
                     doc,
                 ])
                 .map_err(|err| DbError::sqlite(format!("写入 map_unit {}", unit.id), err))?;
@@ -880,17 +993,17 @@ fn import_class_refs(
     {
         let mut insert_stmt = tx
             .prepare_cached(
-                "INSERT INTO class_ref (raw_name, normalized, ue_class_id, blueprint_id) \
+                "INSERT INTO class_ref (raw_name, normalized, ue_class_path, blueprint_path) \
                  VALUES (?1, ?2, ?3, ?4)",
             )
             .map_err(|err| DbError::sqlite("准备写入 class_ref", err))?;
 
         for raw_name in &raw_names {
             let cleaned = clean_raw_class_name(raw_name);
-            let (normalized, ue_class_id, blueprint_id) =
+            let (normalized, ue_class_path, blueprint_path) =
                 resolve_class_ref(&cleaned, &ue_index, &bp_index);
 
-            let is_resolved = ue_class_id.is_some() || blueprint_id.is_some();
+            let is_resolved = ue_class_path.is_some() || blueprint_path.is_some();
             if is_resolved {
                 resolved_rows += 1;
             } else if check_resolution {
@@ -905,7 +1018,7 @@ fn import_class_refs(
             }
 
             insert_stmt
-                .execute(params![raw_name, normalized, ue_class_id, blueprint_id])
+                .execute(params![raw_name, normalized, ue_class_path, blueprint_path])
                 .map_err(|err| DbError::sqlite(format!("写入 class_ref {raw_name}"), err))?;
             inserted_rows += 1;
         }
@@ -1170,6 +1283,63 @@ fn is_likely_level_blueprint(normalized: &str) -> bool {
 }
 
 // ---- SQLite bulk-read helpers ----
+
+fn load_known_chat_event_ids(
+    conn: &Connection,
+    dt_lookup: &UePathLookup<i64>,
+) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+
+    // Include rows already present in `chat_event` (when populated before links).
+    let has_chat_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_event')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| DbError::sqlite("检查 chat_event 表是否存在", err))?;
+    if has_chat_table {
+        let mut stmt = conn
+            .prepare_cached("SELECT id FROM chat_event")
+            .map_err(|err| DbError::sqlite("准备读取 chat_event.id", err))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|err| DbError::sqlite("读取 chat_event.id", err))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| DbError::sqlite("迭代 chat_event.id", err))?
+        {
+            ids.insert(
+                row.get(0)
+                    .map_err(|err| DbError::sqlite("读取 chat_event.id 值", err))?,
+            );
+        }
+    }
+
+    // Because `events` runs after `links` (it validates against `talk_event`), also read chat
+    // event IDs directly from `CDT_ChatEventData` in `dt_row` so ATC triggers are not flagged
+    // as dangling talk events.
+    let chat_dt_path = ensure_datatable_ue_path(CHAT_EVENT_DATA_TABLE);
+    if let Some(&table_id) = dt_lookup.get(&chat_dt_path) {
+        let mut stmt = conn
+            .prepare_cached("SELECT row_name FROM dt_row WHERE table_id = ?1")
+            .map_err(|err| DbError::sqlite("准备读取 CDT_ChatEventData 行名", err))?;
+        let mut rows = stmt
+            .query([table_id])
+            .map_err(|err| DbError::sqlite("读取 CDT_ChatEventData 行名", err))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|err| DbError::sqlite("迭代 CDT_ChatEventData 行名", err))?
+        {
+            ids.insert(
+                row.get(0)
+                    .map_err(|err| DbError::sqlite("读取 CDT_ChatEventData row_name", err))?,
+            );
+        }
+    }
+
+    Ok(ids)
+}
 
 fn load_dt_rows(conn: &Connection, table_id: i64) -> Result<Vec<(String, String)>> {
     let mut stmt = conn

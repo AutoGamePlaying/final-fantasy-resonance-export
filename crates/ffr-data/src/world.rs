@@ -265,8 +265,8 @@ impl WorldData {
 
         let mut quest_board_by_id = HashMap::with_capacity(parts.quest_board.len());
         for (idx, entry) in parts.quest_board.iter().enumerate() {
-            if !entry.is_placeholder() {
-                quest_board_by_id.insert(entry.quest_id, idx);
+            if let Some(quest_id) = entry.quest_id {
+                quest_board_by_id.insert(quest_id, idx);
             }
         }
 

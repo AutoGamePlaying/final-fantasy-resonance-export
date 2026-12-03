@@ -18,12 +18,20 @@ fn raw_table_queries_match_data_store_and_use_indexes() {
 
     let tables = db.dt_tables("Map/").expect("prefix query");
     assert_eq!(tables.len(), 2);
-    assert_eq!(tables[0].path, "Map/CDT_MapData_Prod");
+    assert_eq!(tables[0].path, "/Game/Datatable/Map/CDT_MapData_Prod");
     assert_eq!(tables[0].kind, DataTableType::CompositeDataTable);
     assert_eq!(tables[0].row_struct, "MapData");
     assert_eq!(tables[0].row_count, 2);
-    assert_eq!(tables[1].path, "Map/MapData/DT_MapData_00Com");
+    assert_eq!(
+        tables[1].path,
+        "/Game/Datatable/Map/MapData/DT_MapData_00Com"
+    );
     assert_eq!(tables[1].kind, DataTableType::DataTable);
+    assert_eq!(
+        db.dt_tables("/Game/Datatable/Map/")
+            .expect("full prefix query"),
+        tables
+    );
     assert_eq!(db.dt_tables("").expect("all tables").len(), 2);
     assert!(db.dt_tables("Missing/").expect("missing prefix").is_empty());
 
@@ -77,28 +85,28 @@ fn raw_table_queries_match_data_store_and_use_indexes() {
         db,
         "SELECT id, path, kind, row_struct, row_count FROM dt_table \
          INDEXED BY idx_dt_table_path WHERE path >= ?1 AND path < ?2 ORDER BY path",
-        params!["Map/", "Map0"],
+        params!["/Game/Datatable/Map/", "/Game/Datatable/Map0"],
         &["dt_table"],
     );
     assert_db_uses_index(
         db,
         "SELECT r.doc FROM dt_table AS t INDEXED BY idx_dt_table_path \
          JOIN dt_row AS r ON r.table_id = t.id WHERE t.path = ?1 AND r.row_name = ?2",
-        params!["Map/CDT_MapData_Prod", "RowA"],
+        params!["/Game/Datatable/Map/CDT_MapData_Prod", "RowA"],
         &["dt_table", "dt_row"],
     );
     assert_db_uses_index(
         db,
         "SELECT r.row_name, r.doc FROM dt_table AS t INDEXED BY idx_dt_table_path \
          JOIN dt_row AS r ON r.table_id = t.id WHERE t.path = ?1 ORDER BY r.row_name",
-        ["Map/CDT_MapData_Prod"],
+        ["/Game/Datatable/Map/CDT_MapData_Prod"],
         &["dt_table", "dt_row"],
     );
     assert_db_uses_index(
         db,
         "SELECT id, path, kind, row_struct, row_count FROM dt_table \
          INDEXED BY idx_dt_table_path WHERE path = ?1",
-        ["Map/CDT_MapData_Prod"],
+        ["/Game/Datatable/Map/CDT_MapData_Prod"],
         &["dt_table"],
     );
 }
@@ -146,12 +154,13 @@ fn real_data_all_2618_table_row_counts_match_data_store() {
         match kind {
             "DataTable" | "CompositeDataTable" => {
                 let expected = store.data_table(relative).expect("DataStore data table");
+                let full_path = format!("/Game/Datatable/{relative}");
                 let info = db
-                    .dt_tables(relative)
+                    .dt_tables(&full_path)
                     .expect("database table metadata")
                     .into_iter()
-                    .find(|info| info.path == relative)
-                    .unwrap_or_else(|| panic!("数据库缺少 {relative}"));
+                    .find(|info| info.path == full_path)
+                    .unwrap_or_else(|| panic!("数据库缺少 {full_path}"));
                 assert_eq!(
                     info.row_count,
                     expected.len() as u64,

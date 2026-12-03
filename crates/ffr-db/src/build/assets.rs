@@ -138,12 +138,46 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
         }
     }
 
-    let mut references: Vec<(i64, AssetPackageRef)> = Vec::new();
+    struct ResolvedAssetRef {
+        to_asset_id: Option<i64>,
+        to_package_raw: Option<String>,
+    }
+
+    let mut canonical_refs: BTreeMap<(i64, String, &'static str), ResolvedAssetRef> =
+        BTreeMap::new();
+    let mut dangling_refs: Vec<(i64, AssetPackageRef)> = Vec::new();
     if let Some(full_dir) = full_dir {
         let collected = parse_exports_parallel(full_dir, &exported, ctx.worker_threads())?;
-        references = collected.into_iter().collect();
-        // Sort by exact SQL PRIMARY KEY `(from_asset_id, to_package, kind)` string order.
-        references.sort_by(|(a_id, a_ref), (b_id, b_ref)| {
+        for (from_asset_id, reference) in collected {
+            let kind_str = reference.kind.as_str();
+            let (canonical_pkg, raw_pkg, to_asset_id) = if reference.kind == AssetRefKind::Script {
+                let to_id = package_ids.get(&reference.to_package).copied();
+                (reference.to_package.clone(), None, to_id)
+            } else if let Some((canon, &to_id)) = package_ids.get_entry(&reference.to_package) {
+                let raw = (canon != reference.to_package).then(|| reference.to_package.clone());
+                (canon.to_owned(), raw, Some(to_id))
+            } else {
+                dangling_refs.push((from_asset_id, reference.clone()));
+                (reference.to_package.clone(), None, None)
+            };
+            canonical_refs
+                .entry((from_asset_id, canonical_pkg, kind_str))
+                .and_modify(|existing| {
+                    match (existing.to_package_raw.as_deref(), raw_pkg.as_deref()) {
+                        (None, _) => {}
+                        (_, None) => existing.to_package_raw = None,
+                        (Some(cur), Some(cand)) if cand < cur => {
+                            existing.to_package_raw = Some(cand.to_owned());
+                        }
+                        _ => {}
+                    }
+                })
+                .or_insert(ResolvedAssetRef {
+                    to_asset_id,
+                    to_package_raw: raw_pkg,
+                });
+        }
+        dangling_refs.sort_by(|(a_id, a_ref), (b_id, b_ref)| {
             a_id.cmp(b_id)
                 .then_with(|| a_ref.to_package.cmp(&b_ref.to_package))
                 .then_with(|| a_ref.kind.as_str().cmp(b_ref.kind.as_str()))
@@ -151,25 +185,27 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
     }
 
     let mut unresolved = 0_u64;
+    let ref_rows = canonical_refs.len() as u64;
     {
         let mut ref_stmt = ctx
             .tx()
             .prepare_cached(
-                "INSERT INTO asset_ref (from_asset_id, to_package, to_asset_id, kind) \
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO asset_ref \
+                 (from_asset_id, to_package, to_package_raw, to_asset_id, kind) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )
             .map_err(|err| DbError::sqlite("准备写入 asset_ref", err))?;
-        for (from_asset_id, reference) in &references {
-            let to_asset_id = package_ids.get(&reference.to_package).copied();
+        for ((from_asset_id, to_package, kind_str), resolved) in &canonical_refs {
             ref_stmt
                 .execute(params![
                     from_asset_id,
-                    reference.to_package,
-                    to_asset_id,
-                    reference.kind.as_str(),
+                    to_package,
+                    resolved.to_package_raw,
+                    resolved.to_asset_id,
+                    kind_str,
                 ])
                 .map_err(|err| DbError::sqlite("写入 asset_ref", err))?;
-            if to_asset_id.is_none() && reference.kind != AssetRefKind::Script {
+            if resolved.to_asset_id.is_none() && *kind_str != AssetRefKind::Script.as_str() {
                 unresolved += 1;
             }
         }
@@ -177,22 +213,20 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
 
     package_ids.record_collisions(ctx)?;
 
-    for (from_asset_id, reference) in &references {
-        if reference.kind != AssetRefKind::Script && !package_ids.contains(&reference.to_package) {
-            let subject = source_paths
-                .get(from_asset_id)
-                .map(|&idx| entries[idx].path.as_str())
-                .unwrap_or("unknown");
-            ctx.record_issue(
-                "dangling_asset_ref",
-                subject,
-                &format!(
-                    "kind={} to_package={}",
-                    reference.kind.as_str(),
-                    reference.to_package
-                ),
-            )?;
-        }
+    for (from_asset_id, reference) in &dangling_refs {
+        let subject = source_paths
+            .get(from_asset_id)
+            .map(|&idx| entries[idx].path.as_str())
+            .unwrap_or("unknown");
+        ctx.record_issue(
+            "dangling_asset_ref",
+            subject,
+            &format!(
+                "kind={} to_package={}",
+                reference.kind.as_str(),
+                reference.to_package
+            ),
+        )?;
     }
 
     // Record sources in sorted logical path order (`export-full` before `inventory`).
@@ -248,13 +282,12 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
         })
         .collect::<Vec<_>>()
         .join("、");
-    let total = asset_rows + tag_rows + references.len() as u64 + config_rows;
+    let total = asset_rows + tag_rows + ref_rows + config_rows;
     Ok(StageStats::ok_with_note(
         total,
         format!(
-            "assets={asset_rows} tags={tag_rows} exports={} refs={} unresolved={unresolved} configs={config_rows}；排除标签={excluded_note}；原始数据在 registry.jsonl",
+            "assets={asset_rows} tags={tag_rows} exports={} refs={ref_rows} unresolved={unresolved} configs={config_rows}；排除标签={excluded_note}；原始数据在 registry.jsonl",
             exported.len(),
-            references.len()
         ),
     ))
 }

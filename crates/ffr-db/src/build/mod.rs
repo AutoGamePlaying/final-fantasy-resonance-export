@@ -19,6 +19,7 @@
 pub mod assets;
 pub mod battle;
 pub mod datatable;
+pub mod events;
 pub mod input_ui;
 pub mod levels;
 pub mod links;
@@ -30,7 +31,8 @@ pub mod world;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -41,6 +43,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DbError, Result};
 use crate::hash::{DbHashReport, hash_database, hash_manifest_file};
+use crate::relations::populate_db_relations;
 use crate::schema::{
     DB_APPLICATION_ID, DB_PAGE_SIZE, META_KEY_BUILDER_VERSION, META_KEY_GAME_BUILD_ID,
     META_KEY_SCHEMA_VERSION, SCHEMA_VERSION, apply_index_schemas, apply_table_schemas,
@@ -73,11 +76,12 @@ pub enum Stage {
     Sequences,
     Snapshots,
     Links,
+    Events,
 }
 
 impl Stage {
     /// All stages in canonical build order.
-    pub const ALL: [Stage; 11] = [
+    pub const ALL: [Stage; 12] = [
         Self::Text,
         Self::Datatable,
         Self::Battle,
@@ -89,10 +93,11 @@ impl Stage {
         Self::Sequences,
         Self::Snapshots,
         Self::Links,
+        Self::Events,
     ];
 
     /// Comma-separated list of valid CLI stage names.
-    pub const VALID_NAMES: &'static str = "text, datatable, battle, world, assets, reflection, input_ui, levels, sequences, snapshots, links";
+    pub const VALID_NAMES: &'static str = "text, datatable, battle, world, assets, reflection, input_ui, levels, sequences, snapshots, links, events";
 
     /// Stable stage identifier written to `stage_report`, `source`, and `build_issue`.
     pub const fn as_str(self) -> &'static str {
@@ -108,6 +113,7 @@ impl Stage {
             Self::Sequences => "sequences",
             Self::Snapshots => "snapshots",
             Self::Links => "links",
+            Self::Events => "events",
         }
     }
 
@@ -125,6 +131,7 @@ impl Stage {
             "sequences" => Ok(Self::Sequences),
             "snapshots" => Ok(Self::Snapshots),
             "links" => Ok(Self::Links),
+            "events" => Ok(Self::Events),
             other => Err(DbError::UnknownStage {
                 name: other.to_owned(),
                 valid: Self::VALID_NAMES,
@@ -146,6 +153,7 @@ pub const STAGES: &[(Stage, StageRunner)] = &[
     (Stage::Sequences, sequences::import),
     (Stage::Snapshots, snapshots::import),
     (Stage::Links, links::import),
+    (Stage::Events, events::import),
 ];
 
 /// Input locations supplied to a database build.
@@ -352,6 +360,7 @@ pub struct ImportCtx<'conn> {
     tx: Transaction<'conn>,
     inputs: &'conn BuildInputs,
     data_store: Option<&'conn DataStore>,
+    canonical_asset_packages: Option<&'conn UePathLookup<()>>,
     worker_threads: usize,
     raw_source_hashes: RefCell<&'conn mut BTreeMap<(String, String), Option<String>>>,
 }
@@ -362,6 +371,7 @@ impl<'conn> ImportCtx<'conn> {
         tx: Transaction<'conn>,
         inputs: &'conn BuildInputs,
         data_store: Option<&'conn DataStore>,
+        canonical_asset_packages: Option<&'conn UePathLookup<()>>,
         worker_threads: usize,
         raw_source_hashes: &'conn mut BTreeMap<(String, String), Option<String>>,
     ) -> Self {
@@ -370,6 +380,7 @@ impl<'conn> ImportCtx<'conn> {
             tx,
             inputs,
             data_store,
+            canonical_asset_packages,
             worker_threads,
             raw_source_hashes: RefCell::new(raw_source_hashes),
         }
@@ -403,6 +414,19 @@ impl<'conn> ImportCtx<'conn> {
     /// Shared lazy [`DataStore`] backed by `inputs.export`, if available.
     pub fn data_store(&self) -> Option<&'conn DataStore> {
         self.data_store
+    }
+
+    /// Canonical `asset.package_name` lookup pre-scanned from `inputs.inventory/registry.jsonl`,
+    /// if available.
+    pub(crate) fn canonical_asset_packages(&self) -> Option<&'conn UePathLookup<()>> {
+        self.canonical_asset_packages
+    }
+
+    /// Resolve a UE package path to its canonical casing from `registry.jsonl`, if available.
+    pub(crate) fn canonical_asset_package(&self, path: &str) -> Option<&'conn str> {
+        self.canonical_asset_packages?
+            .get_entry(path)
+            .map(|(canonical, _)| canonical)
     }
 
     /// Return the shared [`DataStore`] or fail with a Chinese error naming the current stage.
@@ -624,6 +648,135 @@ pub(crate) fn normalize_ue_path_key(path: &str) -> String {
     path.to_ascii_lowercase()
 }
 
+/// Ensure a DataTable path carries the canonical `/Game/Datatable/` UE package prefix.
+pub(crate) fn ensure_datatable_ue_path(path: &str) -> String {
+    let normalized = path.trim().replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/Game/Datatable/{trimmed}")
+    }
+}
+
+/// Canonicalize `raw_path` against `target` (falling back to `fallback` when provided).
+///
+/// Returns `(canonical, raw_if_different)` where the second value is `Some(raw_path)` only when a
+/// matching canonical entry was found and differs in spelling from `raw_path`. When no entry
+/// matches, returns `(raw_path, None)`.
+pub(crate) fn canonicalize_ue_path<V, W>(
+    raw_path: &str,
+    target: Option<&UePathLookup<V>>,
+    fallback: Option<&UePathLookup<W>>,
+) -> (String, Option<String>) {
+    let canonical = target
+        .and_then(|lookup| lookup.get_entry(raw_path).map(|(c, _)| c))
+        .or_else(|| fallback.and_then(|lookup| lookup.get_entry(raw_path).map(|(c, _)| c)));
+    match canonical {
+        Some(canon) if canon != raw_path => (canon.to_owned(), Some(raw_path.to_owned())),
+        Some(canon) => (canon.to_owned(), None),
+        None => (raw_path.to_owned(), None),
+    }
+}
+
+/// Load a case-insensitive `UePathLookup` of existing rows from a single-column TEXT table
+/// (returning an empty lookup if the table does not exist or has no rows).
+pub(crate) fn load_table_path_lookup(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<UePathLookup<()>> {
+    let exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .map_err(|err| DbError::sqlite(format!("检查表 {table} 是否存在"), err))?;
+    if !exists {
+        return Ok(UePathLookup::new());
+    }
+    let sql = format!("SELECT \"{column}\" FROM \"{table}\" ORDER BY \"{column}\"");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| DbError::sqlite(format!("准备读取 {table}.{column}"), err))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|err| DbError::sqlite(format!("读取 {table}.{column}"), err))?;
+    let mut lookup = UePathLookup::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|err| DbError::sqlite(format!("迭代 {table}.{column}"), err))?
+    {
+        let path: String = row
+            .get(0)
+            .map_err(|err| DbError::sqlite(format!("读取 {table}.{column} 值"), err))?;
+        lookup.insert(path, ());
+    }
+    Ok(lookup)
+}
+
+/// Fast-scan `<inventory>/registry.jsonl` for canonical `packageName` values so earlier stages
+/// (such as `02_datatable`) can canonicalize UE package casing against `asset.package_name`
+/// without parsing full `ActorsMetaData` tag payloads twice.
+fn load_canonical_asset_packages(inventory_dir: Option<&Path>) -> Result<Option<UePathLookup<()>>> {
+    let Some(path) = inventory_dir
+        .map(|dir| dir.join("registry.jsonl"))
+        .filter(|path| path.is_file())
+    else {
+        return Ok(None);
+    };
+    let file =
+        File::open(&path).map_err(|err| DbError::io("读取资源注册表包名索引", &path, err))?;
+    let mut reader = BufReader::new(file);
+    let mut lookup = UePathLookup::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|err| DbError::io("扫描资源注册表包名", &path, err))?;
+        if read == 0 {
+            break;
+        }
+        if let Some(pkg) = extract_registry_package_name(&line) {
+            lookup.insert(pkg, ());
+        }
+    }
+    if lookup.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(lookup))
+    }
+}
+
+fn extract_registry_package_name(line: &str) -> Option<String> {
+    let key = "\"packageName\"";
+    if let Some(pos) = line.find(key) {
+        let rest = &line[pos + key.len()..];
+        if let Some(after_colon) = rest.trim_start().strip_prefix(':') {
+            let after_colon = after_colon.trim_start();
+            if let Some(after_quote) = after_colon.strip_prefix('"')
+                && let Some(end_quote) = after_quote.find('"')
+            {
+                let value = &after_quote[..end_quote];
+                if !value.contains('\\') {
+                    return (!value.is_empty()).then(|| value.to_owned());
+                }
+            }
+        }
+    }
+    #[derive(Deserialize)]
+    struct PackageNameOnly {
+        #[serde(rename = "packageName", default)]
+        package_name: Option<String>,
+    }
+    serde_json::from_str::<PackageNameOnly>(line)
+        .ok()
+        .and_then(|entry| entry.package_name)
+        .filter(|s| !s.is_empty())
+}
+
 /// Case-only collision where multiple distinct Unreal Engine paths share the same
 /// [`normalize_ue_path_key`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -814,6 +967,11 @@ pub(crate) fn build_with_stages(
         .filter(|dir| dir.is_dir())
         .map(DataStore::new);
 
+    // Pre-scan canonical `asset.package_name` spellings from `registry.jsonl` (if available)
+    // so all stages share one authoritative casing for UE package paths.
+    let canonical_asset_packages =
+        load_canonical_asset_packages(options.inputs.inventory.as_deref())?;
+
     // Step 3: execute each stage in canonical order, each in its own transaction.
     let mut stage_reports = Vec::with_capacity(stage_runners.len());
     let mut raw_source_hashes: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
@@ -851,6 +1009,7 @@ pub(crate) fn build_with_stages(
             tx,
             &options.inputs,
             data_store.as_ref(),
+            canonical_asset_packages.as_ref(),
             worker_threads,
             &mut raw_source_hashes,
         );
@@ -869,6 +1028,18 @@ pub(crate) fn build_with_stages(
         });
     }
 
+    // Post-stage finalization: cross-stage finalizers that populate or backfill tables must run
+    // before indexing and before `populate_db_relations` computes `db_relation` counts.
+    //
+    // Step 3b: backfill inline texts missing from locres into `text`, `text_fts`, and
+    // `text_untranslated` after all domain stages have populated their `*_untranslated` tables.
+    if let Some(text_report) = stage_reports
+        .iter_mut()
+        .find(|report| report.stage == Stage::Text.as_str() && report.status == StageStatus::Ok)
+    {
+        text::finalize_inline_texts(&mut conn, text_report)?;
+    }
+
     // Step 4: write deterministic `meta` and `stage_report` rows before indexing & VACUUM.
     let builder_version = env!("CARGO_PKG_VERSION").to_owned();
     let game_build_id = resolve_game_build_id(options);
@@ -877,7 +1048,11 @@ pub(crate) fn build_with_stages(
     // Step 5: create all secondary indexes after bulk loading.
     apply_index_schemas(&conn)?;
 
-    // Step 6: ANALYZE and VACUUM for deterministic layout and query planner statistics.
+    // Step 6: compute deterministic `db_relation` coverage counts after all stages, post-stage
+    // finalizers, and indexes are in place.
+    populate_db_relations(&mut conn)?;
+
+    // Step 7: ANALYZE and VACUUM for deterministic layout and query planner statistics.
     conn.execute_batch("ANALYZE; VACUUM;")
         .map_err(|err| DbError::sqlite("执行 ANALYZE 与 VACUUM", err))?;
 
@@ -979,7 +1154,7 @@ fn open_build_connection(path: &Path) -> Result<Connection> {
 
 fn missing_input_reason(stage: Stage, inputs: &BuildInputs) -> Option<String> {
     match stage {
-        Stage::Text | Stage::Datatable | Stage::Battle | Stage::World => {
+        Stage::Text | Stage::Datatable | Stage::Battle | Stage::World | Stage::Events => {
             check_required_dir(inputs.export.as_deref(), "--export")
         }
         Stage::Assets => match (&inputs.inventory, &inputs.full) {

@@ -7,16 +7,34 @@ use ffr_data::{DataTableType, datatable_dir, parse_data_table_document};
 use rusqlite::params;
 use serde_json::Value;
 
-use crate::build::{ImportCtx, StageStats, relative_label_under};
+use crate::build::{ImportCtx, StageStats, ensure_datatable_ue_path, relative_label_under};
 use crate::error::{DbError, Result};
 use crate::record::encode_doc;
 use crate::util::path_to_slash_string;
 
-/// Import raw DataTable metadata and rows in normalized relative-path order.
+/// Import raw DataTable metadata and rows in canonical `/Game/Datatable/...` package-path order.
 pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
     let export_root = ctx.require_data_store()?.export_root();
     let root = datatable_dir(export_root);
     let files = json_files_under(&root)?;
+
+    // Resolve canonical `/Game/Datatable/...` paths up front and sort by canonical path so
+    // `dt_table.id` order is independent of filesystem casing.
+    let mut ordered_files: Vec<(Option<String>, PathBuf)> = files
+        .into_iter()
+        .map(|file| {
+            let canonical = relative_table_path(&root, &file).map(|rel| {
+                let full = ensure_datatable_ue_path(&rel);
+                ctx.canonical_asset_package(&full)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or(full)
+            });
+            (canonical, file)
+        })
+        .collect();
+    ordered_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let file_count = ordered_files.len() as u64;
     let mut tables = 0_u64;
     let mut rows = 0_u64;
 
@@ -32,7 +50,7 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
             .prepare_cached("INSERT INTO dt_row (table_id, row_name, doc) VALUES (?1, ?2, ?3)")
             .map_err(|err| DbError::sqlite("准备写入 dt_row", err))?;
 
-        for file in &files {
+        for (canonical_path, file) in &ordered_files {
             let document = read_export_json(file)?;
             match export_type(&document) {
                 Some("DataTable" | "CompositeDataTable") => {}
@@ -49,7 +67,7 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
                 }
             }
 
-            let Some(relative) = relative_table_path(&root, file) else {
+            let Some(table_path) = canonical_path.as_deref() else {
                 let subject = relative_label_under(export_root, "export", file);
                 ctx.record_issue(
                     "invalid_table_path",
@@ -66,16 +84,16 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
             };
             let row_count = i64::try_from(table.rows.len()).unwrap_or(i64::MAX);
             insert_table
-                .execute(params![relative, kind, table.row_struct, row_count])
-                .map_err(|err| DbError::sqlite(format!("写入 dt_table {relative}"), err))?;
+                .execute(params![table_path, kind, table.row_struct, row_count])
+                .map_err(|err| DbError::sqlite(format!("写入 dt_table {table_path}"), err))?;
             let table_id = tx.last_insert_rowid();
             for (row_name, row) in &table.rows {
-                let key = format!("{relative}/{row_name}");
+                let key = format!("{table_path}/{row_name}");
                 let doc = encode_doc("dt_row", key, row)?;
                 insert_row
                     .execute(params![table_id, row_name, doc])
                     .map_err(|err| {
-                        DbError::sqlite(format!("写入 dt_row {relative}/{row_name}"), err)
+                        DbError::sqlite(format!("写入 dt_row {table_path}/{row_name}"), err)
                     })?;
                 rows = rows.saturating_add(1);
             }
@@ -86,7 +104,7 @@ pub fn import(ctx: &mut ImportCtx<'_>) -> Result<StageStats> {
     if tables == 0 {
         return Ok(StageStats::skipped("未实现"));
     }
-    ctx.record_dir_source(&root, Some(files.len() as u64))?;
+    ctx.record_dir_source(&root, Some(file_count))?;
     Ok(StageStats::ok_with_note(
         tables.saturating_add(rows),
         format!("dt_table={tables}, dt_row={rows}"),
@@ -153,7 +171,7 @@ pub(crate) fn export_type(document: &Value) -> Option<&str> {
         .as_str()
 }
 
-fn relative_table_path(root: &Path, file: &Path) -> Option<String> {
+pub(crate) fn relative_table_path(root: &Path, file: &Path) -> Option<String> {
     let relative = file.strip_prefix(root).ok()?.to_str()?;
     let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
     Some(
