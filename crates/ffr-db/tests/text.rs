@@ -6,15 +6,15 @@ use std::time::Instant;
 use ffr_data::world::WorldData;
 use ffr_data::{
     DataStore, FTextValue, ResolveOptions, TextResolver, TextSource, UNTRANSLATED_REASON,
-    UNTRANSLATED_REASON_CJK, UNTRANSLATED_REASON_KANA, UNTRANSLATED_REASON_NON_SIMPLIFIED_HANZI,
-    untranslated_reason_code,
+    UNTRANSLATED_REASON_CJK, UNTRANSLATED_REASON_KANA, UNTRANSLATED_REASON_MISSING_IN_LOCRES,
+    UNTRANSLATED_REASON_NON_SIMPLIFIED_HANZI, untranslated_reason_code,
 };
 use ffr_db::query::text::sql as text_sql;
 use ffr_db::testing::{
     assert_db_uses_index, build_fixture_db, build_fixture_db_stages, build_temp_db,
     fixture_area_dir,
 };
-use ffr_db::{BuildInputs, Stage, UntranslatedField, UntranslatedTextEntry};
+use ffr_db::{BuildInputs, BuildOptions, Stage, UntranslatedField, UntranslatedTextEntry, build};
 use rusqlite::params;
 
 const TABLE_ID: &str = "/Game/Datatable/Strings/Fake/ST_Fake.ST_Fake";
@@ -34,20 +34,26 @@ fn localized_lookup_and_search_use_indexes() {
     assert!(
         text_stage
             .note
-            .contains("text_untranslated=5(en=3, zh-Hans=2)"),
-        "stage_report.note missing text_untranslated counts: {}",
+            .contains("text=8(locres=7, string_table=1, inline=0)")
+            && text_stage
+                .note
+                .contains("text_untranslated=7(en=4, zh-Hans=3)"),
+        "stage_report.note missing text / text_untranslated counts: {}",
         text_stage.note
     );
 
-    // Schema v4: `text` has one row per (ns, key) with `ja`, `en`, `zh` columns and no
-    // `untranslated` column; `text_language` maps BCP-47 tags to column names.
+    // `text` has one row per (ns, key) with `ja`, `en`, `zh`, `origin` columns;
+    // `text_language` maps BCP-47 tags to column names.
     let text_cols: Vec<String> = db
         .query_readonly_json("SELECT name FROM pragma_table_info('text') ORDER BY cid")
         .expect("pragma_table_info(text)")
         .into_iter()
         .map(|row| row["name"].as_str().expect("col name").to_owned())
         .collect();
-    assert_eq!(text_cols, vec!["id", "ns", "key", "ja", "en", "zh"]);
+    assert_eq!(
+        text_cols,
+        vec!["id", "ns", "key", "ja", "en", "zh", "origin"]
+    );
 
     let lang_map: Vec<(String, String)> = db
         .query_readonly_json("SELECT lang, column_name FROM text_language ORDER BY lang")
@@ -167,6 +173,13 @@ fn localized_lookup_and_search_use_indexes() {
         vec![
             UntranslatedTextEntry {
                 ns: "FakeTextNamespace".to_owned(),
+                key: "SourceOnly".to_owned(),
+                lang: "zh-Hans".to_owned(),
+                value: "源だけの文章".to_owned(),
+                reason: UNTRANSLATED_REASON_MISSING_IN_LOCRES.to_owned(),
+            },
+            UntranslatedTextEntry {
+                ns: "FakeTextNamespace".to_owned(),
                 key: "UntranslatedKana".to_owned(),
                 lang: "zh-Hans".to_owned(),
                 value: "テスト未翻訳の技".to_owned(),
@@ -190,6 +203,13 @@ fn localized_lookup_and_search_use_indexes() {
                 lang: "en".to_owned(),
                 value: "白虎".to_owned(),
                 reason: UNTRANSLATED_REASON_CJK.to_owned(),
+            },
+            UntranslatedTextEntry {
+                ns: "FakeTextNamespace".to_owned(),
+                key: "SourceOnly".to_owned(),
+                lang: "en".to_owned(),
+                value: "源だけの文章".to_owned(),
+                reason: UNTRANSLATED_REASON_MISSING_IN_LOCRES.to_owned(),
             },
             UntranslatedTextEntry {
                 ns: "FakeTextNamespace".to_owned(),
@@ -316,6 +336,30 @@ fn localized_lookup_and_search_use_indexes() {
     );
     assert_db_uses_index(
         db,
+        text_sql::TEXT_LOCRES_BY_KEY_JA,
+        params!["FakeTextNamespace", "Greeting"],
+        &["text"],
+    );
+    assert_db_uses_index(
+        db,
+        text_sql::TEXT_LOCRES_BY_KEY_EN,
+        params!["FakeTextNamespace", "Greeting"],
+        &["text"],
+    );
+    assert_db_uses_index(
+        db,
+        text_sql::TEXT_LOCRES_BY_KEY_ZH,
+        params!["FakeTextNamespace", "Greeting"],
+        &["text"],
+    );
+    assert_db_uses_index(
+        db,
+        "SELECT ns, key FROM text WHERE origin = ?1",
+        ["string_table"],
+        &["text"],
+    );
+    assert_db_uses_index(
+        db,
         text_sql::TEXT_ALL_LANGS,
         params!["FakeTextNamespace", "Greeting"],
         &["text"],
@@ -336,7 +380,7 @@ fn localized_lookup_and_search_use_indexes() {
     );
     assert_db_uses_index(
         db,
-        "SELECT value FROM text_untranslated WHERE ns = ?1 AND key = ?2 AND lang = ?3",
+        "SELECT value, reason FROM text_untranslated WHERE ns = ?1 AND key = ?2 AND lang = ?3",
         params!["FakeTextNamespace", "UntranslatedKana", "zh-Hans"],
         &["text_untranslated"],
     );
@@ -644,34 +688,58 @@ fn battle_stage_sets_untranslated_name_zh_to_null_and_keeps_pure_hanzi() {
     );
     assert_eq!(rows[1]["name_zh"].as_str(), Some("青龙"));
 
-    let un_9101 = db
-        .query_readonly_json("SELECT ja, en, zh FROM unit_name WHERE unit_id = 9101")
-        .expect("unit_name 9101");
-    assert_eq!(un_9101.len(), 1);
-    assert_eq!(un_9101[0]["ja"].as_str(), Some(ja_9101.as_str()));
-    assert!(!un_9101[0]["en"].is_null());
-    assert!(un_9101[0]["zh"].is_null());
+    let fts_9101 = db
+        .query_readonly_json(
+            "SELECT u.id FROM unit_fts JOIN unit u ON u.id = unit_fts.rowid \
+             WHERE unit_fts MATCH 'name_zh : \"テスト\"'",
+        )
+        .expect("unit_fts untranslated zh lookup");
+    assert!(
+        fts_9101.is_empty(),
+        "untranslated Japanese in zh must not be indexed in unit_fts.name_zh"
+    );
+    let fts_9201 = db
+        .query_readonly_json(
+            "SELECT u.id FROM unit_fts JOIN unit u ON u.id = unit_fts.rowid \
+             WHERE unit_fts MATCH 'name_en : \"青龙\"'",
+        )
+        .expect("unit_fts untranslated en lookup");
+    assert!(
+        fts_9201.is_empty(),
+        "untranslated CJK in en must not be indexed in unit_fts.name_en"
+    );
 
-    let un_9201 = db
-        .query_readonly_json("SELECT ja, en, zh FROM unit_name WHERE unit_id = 9201")
-        .expect("unit_name 9201");
-    assert_eq!(un_9201.len(), 1);
-    assert_eq!(un_9201[0]["ja"].as_str(), Some("青龙"));
-    assert!(un_9201[0]["en"].is_null());
-    assert_eq!(un_9201[0]["zh"].as_str(), Some("青龙"));
-
-    // Companion tables record every untranslated entity field cleanly.
+    // Companion tables record every untranslated entity field cleanly (including unit 9204,
+    // which is absent from `zh-Hans.json` in the battle fixture).
     assert_eq!(
         db.untranslated_units("zh-Hans")
             .expect("untranslated units zh"),
-        vec![UntranslatedField {
-            key: 9101,
-            field: "name".to_owned(),
-            lang: "zh-Hans".to_owned(),
-            text_ns: "ST_UnitName".to_owned(),
-            text_key: "UnitName9101".to_owned(),
-            value: ja_9101.clone(),
-        }]
+        vec![
+            UntranslatedField {
+                key: 9101,
+                field: "name".to_owned(),
+                lang: "zh-Hans".to_owned(),
+                text_ns: "ST_UnitName".to_owned(),
+                text_key: "UnitName9101".to_owned(),
+                value: ja_9101.clone(),
+            },
+            UntranslatedField {
+                key: 9204,
+                field: "description".to_owned(),
+                lang: "zh-Hans".to_owned(),
+                text_ns: "ST_UnitDescription".to_owned(),
+                text_key: "UnitDescription9204".to_owned(),
+                value: "テスト用未訳".to_owned(),
+            },
+            UntranslatedField {
+                key: 9204,
+                field: "name".to_owned(),
+                lang: "zh-Hans".to_owned(),
+                text_ns: "ST_UnitName".to_owned(),
+                text_key: "UnitName9204".to_owned(),
+                value: "テスト未訳敵".to_owned(),
+            },
+        ]
     );
     assert_eq!(
         db.unit_untranslated_fields(9101).expect("unit 9101 fields"),
@@ -754,7 +822,7 @@ fn battle_stage_sets_untranslated_name_zh_to_null_and_keeps_pure_hanzi() {
     assert!(
         battle_stage
             .note
-            .contains("unit_untranslated(en=1, zh-Hans=1)")
+            .contains("unit_untranslated(en=1, zh-Hans=3)")
             && battle_stage
                 .note
                 .contains("skill_untranslated(en=1, zh-Hans=1)")
@@ -831,12 +899,17 @@ fn world_and_links_stages_populate_companion_untranslated_tables() {
             .unwrap()
             .is_empty()
     );
+    // Item 1 (herb name in zh-Hans, description in en) plus fixture item 9500 (inline seed name
+    // `FAKE_SEED_NAME` missing from both `en` and `zh-Hans`).
     let zh_items = wdb.untranslated_items("zh-Hans").unwrap();
     let en_items = wdb.untranslated_items("en").unwrap();
-    assert_eq!(zh_items.len(), 1);
+    assert_eq!(zh_items.len(), 2);
     assert_eq!(zh_items[0].field, "name");
-    assert_eq!(en_items.len(), 1);
+    assert_eq!(zh_items[1].key, 9500);
+    assert_eq!(zh_items[1].value, "未翻訳の種");
+    assert_eq!(en_items.len(), 2);
     assert_eq!(en_items[0].field, "description");
+    assert_eq!(en_items[1].key, 9500);
     assert_eq!(
         wdb.item_untranslated_fields(zh_items[0].key).unwrap().len(),
         2
@@ -868,7 +941,7 @@ fn world_and_links_stages_populate_companion_untranslated_tables() {
     assert!(
         world_stage
             .note
-            .contains("item_untranslated(en=1, zh-Hans=1)")
+            .contains("item_untranslated(en=2, zh-Hans=2)")
             && world_stage
                 .note
                 .contains("map_untranslated(en=0, zh-Hans=1)")
@@ -927,16 +1000,21 @@ fn world_and_links_stages_populate_companion_untranslated_tables() {
     .expect("build links temp db");
     let ldb = links_db.db();
 
+    // Both `L1` (mutated `same_as_ja_with_kana`) and `L3_UNTRANS` (`missing_in_locres`) appear.
     let zh_lines = ldb.untranslated_talk_lines("zh-Hans").unwrap();
-    assert_eq!(zh_lines.len(), 1);
-    assert_eq!(zh_lines[0].field, "text");
-    assert_eq!(zh_lines[0].text_ns, "ST_MockStory");
-    assert_eq!(zh_lines[0].text_key, "L1");
-    let (tp, row_k) = &zh_lines[0].key;
+    assert_eq!(zh_lines.len(), 2);
+    let l1_line = zh_lines
+        .iter()
+        .find(|l| l.text_key == "L1")
+        .expect("L1 untranslated talk line");
+    assert_eq!(l1_line.field, "text");
+    assert_eq!(l1_line.text_ns, "ST_MockStory");
+    let (tp, row_k) = &l1_line.key;
     assert_eq!(
         ldb.talk_line_untranslated_fields(tp, row_k).unwrap().len(),
         2
     );
+    assert!(zh_lines.iter().any(|l| l.text_key == "L3_UNTRANS"));
     let resolved_lines = ldb.talk_lines("EV_STORY_01", "zh-Hans").unwrap();
     let first_line = resolved_lines
         .iter()
@@ -972,7 +1050,7 @@ fn world_and_links_stages_populate_companion_untranslated_tables() {
     assert!(
         links_stage
             .note
-            .contains("talk_line_untranslated(en=1, zh-Hans=1)")
+            .contains("talk_line_untranslated(en=2, zh-Hans=2)")
             && links_stage
                 .note
                 .contains("map_unit_untranslated(en=0, zh-Hans=1)"),
@@ -1066,6 +1144,27 @@ fn wide_multilingual_tables_match_long_per_language_expansion() {
             }
         }
     }
+    // Keys present in `ja` with non-empty source but absent from a loaded non-native locres are
+    // recorded in `text_untranslated` with reason `missing_in_locres`.
+    for (ns, entries) in ja_doc.as_object().expect("ja root object") {
+        for (key, val) in entries.as_object().expect("ja ns object") {
+            let ja_val = val.as_str().expect("ja string");
+            if ja_val.is_empty() {
+                continue;
+            }
+            for (lang, doc) in [("en", &en_doc), ("zh-Hans", &zh_doc)] {
+                if doc.get(ns).and_then(|m| m.get(key)).is_none() {
+                    expected_untranslated.insert((
+                        ns.clone(),
+                        key.clone(),
+                        lang.to_owned(),
+                        ja_val.to_owned(),
+                        UNTRANSLATED_REASON_MISSING_IN_LOCRES.to_owned(),
+                    ));
+                }
+            }
+        }
+    }
 
     let text_db = build_temp_db(
         "wide-vs-long-text",
@@ -1132,7 +1231,7 @@ fn wide_multilingual_tables_match_long_per_language_expansion() {
         .collect();
     assert_eq!(actual_untranslated, expected_untranslated);
 
-    // 2. `unit_name` and `skill_name`: wide unpivot equals long per-language expansion.
+    // 2. `unit` and `skill`: wide unpivot equals long per-language expansion directly on object tables.
     let battle_export = fixture_area_dir("battle").join("export");
     let battle_db = build_fixture_db_stages("battle", Some(vec![Stage::Text, Stage::Battle]))
         .expect("build battle fixture");
@@ -1155,17 +1254,17 @@ fn wide_multilingual_tables_match_long_per_language_expansion() {
     }
     let actual_unit_names: BTreeSet<(i64, String, String)> = bdb
         .query_readonly_json(
-            "SELECT unit_id, 'ja' AS lang, ja AS name FROM unit_name WHERE ja IS NOT NULL \
+            "SELECT id, 'ja' AS lang, name_ja AS name FROM unit WHERE name_ja IS NOT NULL \
              UNION ALL \
-             SELECT unit_id, 'en' AS lang, en AS name FROM unit_name WHERE en IS NOT NULL \
+             SELECT id, 'en' AS lang, name_en AS name FROM unit WHERE name_en IS NOT NULL \
              UNION ALL \
-             SELECT unit_id, 'zh-Hans' AS lang, zh AS name FROM unit_name WHERE zh IS NOT NULL",
+             SELECT id, 'zh-Hans' AS lang, name_zh AS name FROM unit WHERE name_zh IS NOT NULL",
         )
-        .expect("unpivot unit_name")
+        .expect("unpivot unit names")
         .into_iter()
         .map(|row| {
             (
-                row["unit_id"].as_i64().expect("unit_id"),
+                row["id"].as_i64().expect("id"),
                 row["lang"].as_str().expect("lang").to_owned(),
                 row["name"].as_str().expect("name").to_owned(),
             )
@@ -1187,17 +1286,17 @@ fn wide_multilingual_tables_match_long_per_language_expansion() {
     }
     let actual_skill_names: BTreeSet<(i64, String, String)> = bdb
         .query_readonly_json(
-            "SELECT skill_id, 'ja' AS lang, ja AS name FROM skill_name WHERE ja IS NOT NULL \
+            "SELECT id, 'ja' AS lang, name_ja AS name FROM skill WHERE name_ja IS NOT NULL \
              UNION ALL \
-             SELECT skill_id, 'en' AS lang, en AS name FROM skill_name WHERE en IS NOT NULL \
+             SELECT id, 'en' AS lang, name_en AS name FROM skill WHERE name_en IS NOT NULL \
              UNION ALL \
-             SELECT skill_id, 'zh-Hans' AS lang, zh AS name FROM skill_name WHERE zh IS NOT NULL",
+             SELECT id, 'zh-Hans' AS lang, name_zh AS name FROM skill WHERE name_zh IS NOT NULL",
         )
-        .expect("unpivot skill_name")
+        .expect("unpivot skill names")
         .into_iter()
         .map(|row| {
             (
-                row["skill_id"].as_i64().expect("skill_id"),
+                row["id"].as_i64().expect("id"),
                 row["lang"].as_str().expect("lang").to_owned(),
                 row["name"].as_str().expect("name").to_owned(),
             )
@@ -1205,7 +1304,7 @@ fn wide_multilingual_tables_match_long_per_language_expansion() {
         .collect();
     assert_eq!(actual_skill_names, expected_skill_names);
 
-    // 3. `world_name`: wide unpivot + `en_lower` equal long per-language expansion.
+    // 3. `map` and `item`: wide unpivot equals long per-language expansion directly on object tables.
     let world_export = fixture_area_dir("world").join("export");
     let world_db = build_fixture_db_stages("world", Some(vec![Stage::Text, Stage::World]))
         .expect("build world fixture");
@@ -1220,7 +1319,7 @@ fn wide_multilingual_tables_match_long_per_language_expansion() {
             if let Some(name) = world_resolver
                 .resolve_with(&map.name, Some(lang), ResolveOptions::default())
                 .text
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.is_empty())
             {
                 expected_world_names.insert(("map".to_owned(), map.id, lang.to_owned(), name));
             }
@@ -1231,7 +1330,7 @@ fn wide_multilingual_tables_match_long_per_language_expansion() {
             if let Some(name) = world_resolver
                 .resolve_with(&item.name, Some(lang), ResolveOptions::default())
                 .text
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.is_empty())
             {
                 expected_world_names.insert(("item".to_owned(), item.id, lang.to_owned(), name));
             }
@@ -1239,13 +1338,19 @@ fn wide_multilingual_tables_match_long_per_language_expansion() {
     }
     let actual_world_names: BTreeSet<(String, i64, String, String)> = wdb
         .query_readonly_json(
-            "SELECT entity_kind, entity_id, 'ja' AS lang, ja AS name FROM world_name WHERE ja IS NOT NULL \
+            "SELECT 'map' AS entity_kind, id AS entity_id, 'ja' AS lang, name_ja AS name FROM map WHERE name_ja IS NOT NULL \
              UNION ALL \
-             SELECT entity_kind, entity_id, 'en' AS lang, en AS name FROM world_name WHERE en IS NOT NULL \
+             SELECT 'map' AS entity_kind, id AS entity_id, 'en' AS lang, name_en AS name FROM map WHERE name_en IS NOT NULL \
              UNION ALL \
-             SELECT entity_kind, entity_id, 'zh-Hans' AS lang, zh AS name FROM world_name WHERE zh IS NOT NULL",
+             SELECT 'map' AS entity_kind, id AS entity_id, 'zh-Hans' AS lang, name_zh AS name FROM map WHERE name_zh IS NOT NULL \
+             UNION ALL \
+             SELECT 'item' AS entity_kind, id AS entity_id, 'ja' AS lang, name_ja AS name FROM item WHERE name_ja IS NOT NULL \
+             UNION ALL \
+             SELECT 'item' AS entity_kind, id AS entity_id, 'en' AS lang, name_en AS name FROM item WHERE name_en IS NOT NULL \
+             UNION ALL \
+             SELECT 'item' AS entity_kind, id AS entity_id, 'zh-Hans' AS lang, name_zh AS name FROM item WHERE name_zh IS NOT NULL",
         )
-        .expect("unpivot world_name")
+        .expect("unpivot map and item names")
         .into_iter()
         .map(|row| {
             (
@@ -1258,27 +1363,36 @@ fn wide_multilingual_tables_match_long_per_language_expansion() {
         .collect();
     assert_eq!(actual_world_names, expected_world_names);
 
-    let world_en_lower_mismatches = wdb
-        .query_readonly_json(
-            "SELECT entity_kind, entity_id, en, en_lower FROM world_name \
-             WHERE (en IS NULL AND en_lower IS NOT NULL) \
-                OR (en IS NOT NULL AND en_lower != lower(en))",
-        )
-        .expect("check world_name.en_lower");
-    assert!(
-        world_en_lower_mismatches.is_empty(),
-        "world_name.en_lower mismatches: {world_en_lower_mismatches:?}"
-    );
-
-    // 4. Verify all 4 FTS5 tables have columns [ja, en, zh] and all 17 object tables have
-    //    consecutive (_ja, _en, _zh) sibling columns in that exact order.
+    // 4. Verify deleted derived name tables are gone, all 5 FTS5 tables have expected columns
+    //    and pass FTS5 integrity-check, and all 17 object tables have consecutive (_ja, _en, _zh)
+    //    sibling columns in that exact order.
     let full_db = build_fixture_db("links").expect("build full links fixture");
     let fdb = full_db.db();
-    for fts in [
-        "text_fts",
+    for dropped in [
+        "unit_name",
         "unit_name_fts",
+        "skill_name",
         "skill_name_fts",
+        "world_name",
         "world_name_fts",
+    ] {
+        let found = fdb
+            .query_readonly_json(&format!(
+                "SELECT name FROM sqlite_master WHERE name = '{dropped}'"
+            ))
+            .expect("check dropped table");
+        assert!(
+            found.is_empty(),
+            "deprecated table '{dropped}' must not exist in schema v5"
+        );
+    }
+
+    for (fts, expected_cols) in [
+        ("text_fts", vec!["ja", "en", "zh"]),
+        ("unit_fts", vec!["name_ja", "name_en", "name_zh"]),
+        ("skill_fts", vec!["name_ja", "name_en", "name_zh"]),
+        ("map_fts", vec!["name_ja", "name_en", "name_zh"]),
+        ("item_fts", vec!["name_ja", "name_en", "name_zh"]),
     ] {
         let cols: Vec<String> = fdb
             .query_readonly_json(&format!(
@@ -1288,7 +1402,18 @@ fn wide_multilingual_tables_match_long_per_language_expansion() {
             .into_iter()
             .map(|r| r["name"].as_str().expect("col").to_owned())
             .collect();
-        assert_eq!(cols, vec!["ja", "en", "zh"], "FTS5 columns for {fts}");
+        assert_eq!(cols, expected_cols, "FTS5 columns for {fts}");
+    }
+    {
+        let rw_conn = rusqlite::Connection::open(full_db.path()).expect("open rw for fts check");
+        for fts in ["text_fts", "unit_fts", "skill_fts", "map_fts", "item_fts"] {
+            rw_conn
+                .execute(
+                    &format!("INSERT INTO {fts}({fts}) VALUES('integrity-check')"),
+                    [],
+                )
+                .unwrap_or_else(|err| panic!("{fts} integrity-check failed: {err}"));
+        }
     }
 
     let sibling_checks = [
@@ -1380,4 +1505,602 @@ fn real_export() -> Option<PathBuf> {
     path.join("Localization/zh-Hans.json")
         .is_file()
         .then_some(path)
+}
+
+#[test]
+fn missing_in_locres_backfills_string_table_inline_partial_empty_and_conflicts() {
+    let temp = tempfile::tempdir().expect("create temp workspace");
+    let export_dir = temp.path().join("export");
+    copy_dir_recursive(&fixture_area_dir("links").join("export"), &export_dir);
+
+    let loc_dir = export_dir.join("Localization");
+    let dt_dir = export_dir.join("FFRS/Content/Datatable");
+
+    // 1. Add StringTable entries:
+    //    - `ST_ONLY_NONEMPTY`: absent from all locres, non-empty source -> `origin='string_table'`
+    //      + `text_untranslated` for `en` & `zh-Hans` with `missing_in_locres`.
+    //    - `ST_ONLY_EMPTY`: absent from all locres, empty source `""` -> placeholder slot,
+    //      skipped from both `text` and `text_untranslated`.
+    //    - `ST_PARTIAL_EN`: translated in `en.json`, absent from `ja.json` & `zh-Hans.json` ->
+    //      `origin='locres'`, `text_untranslated` ONLY for `zh-Hans`.
+    let st_world_path = dt_dir.join("Strings/ST_MockWorld.json");
+    let mut st_world: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&st_world_path).expect("read ST_MockWorld"))
+            .expect("parse ST_MockWorld");
+    let st_entries = st_world[0]["StringTable"]["KeysToEntries"]
+        .as_object_mut()
+        .expect("ST_MockWorld KeysToEntries");
+    st_entries.insert(
+        "ST_ONLY_NONEMPTY".to_owned(),
+        serde_json::Value::String("文字列テーブル原文".to_owned()),
+    );
+    st_entries.insert(
+        "ST_ONLY_EMPTY".to_owned(),
+        serde_json::Value::String(String::new()),
+    );
+    st_entries.insert(
+        "ST_PARTIAL_EN".to_owned(),
+        serde_json::Value::String("片言語テーブル原文".to_owned()),
+    );
+    fs::write(
+        &st_world_path,
+        serde_json::to_string_pretty(&st_world).expect("serialize ST_MockWorld"),
+    )
+    .expect("write ST_MockWorld");
+
+    // 2. Mutate locres files to include:
+    //    - `ST_MockWorld/ST_PARTIAL_EN` ONLY in `en.json`
+    //    - `InlinePartial/CHAT_PARTIAL` ONLY in `en.json`
+    //    - `ST_MockWorld/SAME_KANA` (`same_as_ja_with_kana`) and `ST_MockWorld/SAME_HANZI`
+    //      (`same_as_ja_with_cjk` in en, valid in zh-Hans) to confirm existing rules stay intact.
+    let mut ja: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(loc_dir.join("ja.json")).expect("read ja"))
+            .expect("parse ja");
+    let mut en: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(loc_dir.join("en.json")).expect("read en"))
+            .expect("parse en");
+    let mut zh: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(loc_dir.join("zh-Hans.json")).expect("read zh-Hans"),
+    )
+    .expect("parse zh-Hans");
+
+    en["ST_MockWorld"]["ST_PARTIAL_EN"] = serde_json::json!("Partial Table English");
+    en["InlinePartial"] = serde_json::json!({ "CHAT_PARTIAL": "Partial Chat Title" });
+    ja["ST_MockWorld"]["SAME_KANA"] = serde_json::json!("テスト仮名");
+    en["ST_MockWorld"]["SAME_KANA"] = serde_json::json!("テスト仮名");
+    zh["ST_MockWorld"]["SAME_KANA"] = serde_json::json!("テスト仮名");
+    ja["ST_MockWorld"]["SAME_HANZI"] = serde_json::json!("白虎");
+    en["ST_MockWorld"]["SAME_HANZI"] = serde_json::json!("白虎");
+    zh["ST_MockWorld"]["SAME_HANZI"] = serde_json::json!("白虎");
+
+    for (file, doc) in [("ja.json", &ja), ("en.json", &en), ("zh-Hans.json", &zh)] {
+        fs::write(
+            loc_dir.join(file),
+            serde_json::to_string_pretty(doc).expect("serialize locres"),
+        )
+        .expect("write locres");
+    }
+
+    // 3. Add an inline shop (`DT_ShopList`, `道具ショップ`) plus an empty-source inline shop.
+    let shop_path = dt_dir.join("Shop/DT_ShopList.json");
+    let mut shops: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&shop_path).expect("read DT_ShopList"))
+            .expect("parse DT_ShopList");
+    let shop_rows = shops[0]["Rows"].as_object_mut().expect("shop rows");
+    shop_rows.insert(
+        "ShopInline".to_owned(),
+        serde_json::json!({
+            "ShopID": 901,
+            "ShopName": {
+                "Namespace": "DT_ShopList",
+                "Key": "ShopInline_Name",
+                "SourceString": "道具ショップ",
+                "LocalizedString": "道具ショップ"
+            },
+            "ItemList": [],
+            "SellItemList": []
+        }),
+    );
+    shop_rows.insert(
+        "ShopEmptyInline".to_owned(),
+        serde_json::json!({
+            "ShopID": 902,
+            "ShopName": {
+                "Namespace": "DT_ShopList",
+                "Key": "ShopEmptyInline_Name",
+                "SourceString": "",
+                "LocalizedString": ""
+            },
+            "ItemList": [],
+            "SellItemList": []
+        }),
+    );
+    fs::write(
+        &shop_path,
+        serde_json::to_string_pretty(&shops).expect("serialize DT_ShopList"),
+    )
+    .expect("write DT_ShopList");
+
+    // 4. Add an inline talk_line (`DT_MockStory_01`) missing from locres.
+    let story_path = dt_dir.join("Event/Text/DT_MockStory_01.json");
+    let mut story: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&story_path).expect("read DT_MockStory_01"))
+            .expect("parse DT_MockStory_01");
+    story[0]["Rows"]
+        .as_object_mut()
+        .expect("story rows")
+        .insert(
+            "Line_Inline".to_owned(),
+            serde_json::json!({
+                "TalkId": -1,
+                "WindowType": "ETalkEventWindowType::Normal",
+                "Speaker": "テスト勇者",
+                "Emotion": "ETalkSpeakerEmotion::Normal",
+                "WindowPosition": "ETalkEventWindowPosition::Lower",
+                "ContentText": {
+                    "Namespace": "",
+                    "Key": "HASH_INLINE_TALK_01",
+                    "SourceString": "内联对话原文テスト",
+                    "LocalizedString": "内联对话原文テスト"
+                },
+                "Voice": "",
+                "IsVoiceValid": false
+            }),
+        );
+    fs::write(
+        &story_path,
+        serde_json::to_string_pretty(&story).expect("serialize DT_MockStory_01"),
+    )
+    .expect("write DT_MockStory_01");
+
+    // 5. Add `CDT_ChatEventData` with:
+    //    - Two events sharing `("", "CONFLICT_KEY")` with different source strings (B before A)
+    //    - One event with inline text missing ONLY in `zh-Hans` (`InlinePartial|CHAT_PARTIAL`)
+    //    - One event with `CultureInvariant` title (must never enter untranslated/text)
+    let chat_dir = dt_dir.join("Chat/Event");
+    fs::create_dir_all(&chat_dir).expect("create Chat/Event dir");
+    fs::write(
+        chat_dir.join("CDT_ChatEventData.json"),
+        serde_json::to_string_pretty(&serde_json::json!([{
+            "Type": "CompositeDataTable",
+            "Name": "CDT_ChatEventData",
+            "Package": "/Game/Datatable/Chat/Event/CDT_ChatEventData",
+            "Properties": {
+                "ParentTables": [],
+                "RowStruct": { "ObjectName": "Class'ChatEventData'", "ObjectPath": "/Script/mucha" }
+            },
+            "Rows": {
+                "CHAT_CONFLICT_B": {
+                    "Title": {
+                        "Namespace": "",
+                        "Key": "CONFLICT_KEY",
+                        "SourceString": "テスト案B",
+                        "LocalizedString": "テスト案B"
+                    },
+                    "TalkDataTable": { "AssetPathName": "None", "SubPathString": "" },
+                    "CueSheetName": "",
+                    "IsRegisterList": false,
+                    "IsHeaderVisible": false,
+                    "IsHeaderKeyGuideHide": false,
+                    "IsHeaderAnimSkip": false,
+                    "IsTypewriterEffectSkip": false,
+                    "IsMysidiaLadar": false,
+                    "RequiredUnitList": [],
+                    "OnFlagList": []
+                },
+                "CHAT_CONFLICT_A": {
+                    "Title": {
+                        "Namespace": "",
+                        "Key": "CONFLICT_KEY",
+                        "SourceString": "テスト案A",
+                        "LocalizedString": "テスト案A"
+                    },
+                    "TalkDataTable": { "AssetPathName": "None", "SubPathString": "" },
+                    "CueSheetName": "",
+                    "IsRegisterList": false,
+                    "IsHeaderVisible": false,
+                    "IsHeaderKeyGuideHide": false,
+                    "IsHeaderAnimSkip": false,
+                    "IsTypewriterEffectSkip": false,
+                    "IsMysidiaLadar": false,
+                    "RequiredUnitList": [],
+                    "OnFlagList": []
+                },
+                "CHAT_PARTIAL_LANG": {
+                    "Title": {
+                        "Namespace": "InlinePartial",
+                        "Key": "CHAT_PARTIAL",
+                        "SourceString": "部分チャット原文",
+                        "LocalizedString": "部分チャット原文"
+                    },
+                    "TalkDataTable": { "AssetPathName": "None", "SubPathString": "" },
+                    "CueSheetName": "",
+                    "IsRegisterList": false,
+                    "IsHeaderVisible": false,
+                    "IsHeaderKeyGuideHide": false,
+                    "IsHeaderAnimSkip": false,
+                    "IsTypewriterEffectSkip": false,
+                    "IsMysidiaLadar": false,
+                    "RequiredUnitList": [],
+                    "OnFlagList": []
+                },
+                "CHAT_INVARIANT": {
+                    "Title": { "CultureInvariantString": "INVARIANT_99" },
+                    "TalkDataTable": { "AssetPathName": "None", "SubPathString": "" },
+                    "CueSheetName": "",
+                    "IsRegisterList": false,
+                    "IsHeaderVisible": false,
+                    "IsHeaderKeyGuideHide": false,
+                    "IsHeaderAnimSkip": false,
+                    "IsTypewriterEffectSkip": false,
+                    "IsMysidiaLadar": false,
+                    "RequiredUnitList": [],
+                    "OnFlagList": []
+                }
+            }
+        }]))
+        .expect("serialize CDT_ChatEventData"),
+    )
+    .expect("write CDT_ChatEventData");
+
+    let stages = Some(vec![
+        Stage::Text,
+        Stage::Datatable,
+        Stage::World,
+        Stage::Links,
+        Stage::Events,
+    ]);
+    let db_a = temp.path().join("run_a.sqlite");
+    let db_b = temp.path().join("run_b.sqlite");
+    let rep_a = build(&BuildOptions {
+        inputs: BuildInputs {
+            export: Some(export_dir.clone()),
+            ..BuildInputs::default()
+        },
+        output: db_a.clone(),
+        stages: stages.clone(),
+        game_build_id: Some("v5c-test".to_owned()),
+        threads: Some(1),
+    })
+    .expect("build db A");
+    let rep_b = build(&BuildOptions {
+        inputs: BuildInputs {
+            export: Some(export_dir.clone()),
+            ..BuildInputs::default()
+        },
+        output: db_b.clone(),
+        stages,
+        game_build_id: Some("v5c-test".to_owned()),
+        threads: Some(4),
+    })
+    .expect("build db B");
+
+    // Reproducibility: identical file and content hashes across thread counts.
+    assert_eq!(rep_a.file_sha256, rep_b.file_sha256);
+    assert_eq!(rep_a.content_sha256, rep_b.content_sha256);
+
+    let db = ffr_db::GameDb::open(&db_a).expect("open db A");
+
+    // Helper to query `(ja, en, zh, origin)` from `text`.
+    type TextRowWithOrigin = (Option<String>, Option<String>, Option<String>, String);
+    let text_row = |ns: &str, key: &str| -> Option<TextRowWithOrigin> {
+        db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT ja, en, zh, origin FROM text WHERE ns = ?1 AND key = ?2")
+                .expect("prepare");
+            let mut rows = stmt.query(params![ns, key]).expect("query");
+            if let Some(row) = rows.next().expect("next") {
+                Ok(Some((
+                    row.get(0).unwrap(),
+                    row.get(1).unwrap(),
+                    row.get(2).unwrap(),
+                    row.get(3).unwrap(),
+                )))
+            } else {
+                Ok(None)
+            }
+        })
+        .expect("query text row")
+    };
+
+    // A. StringTable non-empty missing locres.
+    assert_eq!(
+        text_row("ST_MockWorld", "ST_ONLY_NONEMPTY"),
+        Some((
+            Some("文字列テーブル原文".to_owned()),
+            None,
+            None,
+            "string_table".to_owned(),
+        ))
+    );
+    for lang in ["en", "zh-Hans"] {
+        assert_eq!(
+            db.text_untranslated("ST_MockWorld", "ST_ONLY_NONEMPTY", lang)
+                .expect("st untranslated"),
+            Some(UntranslatedTextEntry {
+                ns: "ST_MockWorld".to_owned(),
+                key: "ST_ONLY_NONEMPTY".to_owned(),
+                lang: lang.to_owned(),
+                value: "文字列テーブル原文".to_owned(),
+                reason: UNTRANSLATED_REASON_MISSING_IN_LOCRES.to_owned(),
+            })
+        );
+    }
+
+    // B. StringTable empty source -> placeholder slot, skipped from both `text` and `text_untranslated`.
+    assert_eq!(text_row("ST_MockWorld", "ST_ONLY_EMPTY"), None);
+    assert_eq!(
+        db.text_untranslated("ST_MockWorld", "ST_ONLY_EMPTY", "en")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db.text_untranslated("ST_MockWorld", "ST_ONLY_EMPTY", "zh-Hans")
+            .unwrap(),
+        None
+    );
+
+    // C. StringTable missing ONLY `zh-Hans`.
+    assert_eq!(
+        text_row("ST_MockWorld", "ST_PARTIAL_EN"),
+        Some((
+            None,
+            Some("Partial Table English".to_owned()),
+            None,
+            "locres".to_owned(),
+        ))
+    );
+    assert_eq!(
+        db.text_untranslated("ST_MockWorld", "ST_PARTIAL_EN", "en")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db.text_untranslated("ST_MockWorld", "ST_PARTIAL_EN", "zh-Hans")
+            .unwrap(),
+        Some(UntranslatedTextEntry {
+            ns: "ST_MockWorld".to_owned(),
+            key: "ST_PARTIAL_EN".to_owned(),
+            lang: "zh-Hans".to_owned(),
+            value: "片言語テーブル原文".to_owned(),
+            reason: UNTRANSLATED_REASON_MISSING_IN_LOCRES.to_owned(),
+        })
+    );
+
+    // D. Inline shop (`道具ショップ`): shop_untranslated + text (`origin='inline'`) + text_fts + text_untranslated.
+    let shop_901 = db
+        .query_readonly_json("SELECT name_ja, name_en, name_zh FROM shop WHERE id = 901")
+        .expect("query shop 901");
+    assert_eq!(shop_901[0]["name_ja"].as_str(), Some("道具ショップ"));
+    assert!(shop_901[0]["name_en"].is_null());
+    assert!(shop_901[0]["name_zh"].is_null());
+    assert_eq!(db.shop_untranslated_fields(901).unwrap().len(), 2);
+    assert_eq!(
+        text_row("DT_ShopList", "ShopInline_Name"),
+        Some((
+            Some("道具ショップ".to_owned()),
+            None,
+            None,
+            "inline".to_owned(),
+        ))
+    );
+    for lang in ["en", "zh-Hans"] {
+        assert_eq!(
+            db.text_untranslated("DT_ShopList", "ShopInline_Name", lang)
+                .unwrap(),
+            Some(UntranslatedTextEntry {
+                ns: "DT_ShopList".to_owned(),
+                key: "ShopInline_Name".to_owned(),
+                lang: lang.to_owned(),
+                value: "道具ショップ".to_owned(),
+                reason: UNTRANSLATED_REASON_MISSING_IN_LOCRES.to_owned(),
+            })
+        );
+    }
+    let fts_shop = db.search_text("道具ショップ", Some("ja"), 10).unwrap();
+    assert_eq!(fts_shop.len(), 1);
+    assert_eq!(fts_shop[0].ns, "DT_ShopList");
+    assert_eq!(fts_shop[0].key, "ShopInline_Name");
+    assert!(
+        db.search_text("道具ショップ", Some("zh-Hans"), 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // E. Empty-source inline shop -> absent from shop_untranslated, text, text_untranslated.
+    assert!(db.shop_untranslated_fields(902).unwrap().is_empty());
+    assert_eq!(text_row("DT_ShopList", "ShopEmptyInline_Name"), None);
+
+    // F. Inline talk_line -> talk_line_untranslated + text (`origin='inline'`) + talk_lines("ja").
+    assert_eq!(
+        db.talk_line_untranslated_fields(
+            "/Game/Datatable/Event/Text/DT_MockStory_01",
+            "Line_Inline"
+        )
+        .unwrap()
+        .len(),
+        2
+    );
+    assert_eq!(
+        text_row("", "HASH_INLINE_TALK_01"),
+        Some((
+            Some("内联对话原文テスト".to_owned()),
+            None,
+            None,
+            "inline".to_owned(),
+        ))
+    );
+    let ja_talk = db.talk_lines("EV_STORY_01", "ja").unwrap();
+    assert_eq!(
+        ja_talk
+            .iter()
+            .find(|l| l.row_key == "Line_Inline")
+            .and_then(|l| l.text.as_deref()),
+        Some("内联对话原文テスト")
+    );
+    let zh_talk = db.talk_lines("EV_STORY_01", "zh-Hans").unwrap();
+    assert_eq!(
+        zh_talk
+            .iter()
+            .find(|l| l.row_key == "Line_Inline")
+            .and_then(|l| l.text.as_deref()),
+        None
+    );
+
+    // G. Inline chat_event missing ONLY `zh-Hans` -> stays `origin='locres'`, `text_untranslated` only `zh-Hans`.
+    let partial_ev = db
+        .chat_event("CHAT_PARTIAL_LANG")
+        .unwrap()
+        .expect("CHAT_PARTIAL_LANG exists");
+    assert_eq!(partial_ev.title_en.as_deref(), Some("Partial Chat Title"));
+    assert_eq!(partial_ev.title_zh, None);
+    let partial_fields = db
+        .chat_event_untranslated_fields("CHAT_PARTIAL_LANG")
+        .unwrap();
+    assert_eq!(partial_fields.len(), 1);
+    assert_eq!(partial_fields[0].lang, "zh-Hans");
+    assert_eq!(partial_fields[0].value, "部分チャット原文");
+    assert_eq!(
+        text_row("InlinePartial", "CHAT_PARTIAL"),
+        Some((
+            None,
+            Some("Partial Chat Title".to_owned()),
+            None,
+            "locres".to_owned(),
+        ))
+    );
+    assert_eq!(
+        db.text_untranslated("InlinePartial", "CHAT_PARTIAL", "en")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        db.text_untranslated("InlinePartial", "CHAT_PARTIAL", "zh-Hans")
+            .unwrap(),
+        Some(UntranslatedTextEntry {
+            ns: "InlinePartial".to_owned(),
+            key: "CHAT_PARTIAL".to_owned(),
+            lang: "zh-Hans".to_owned(),
+            value: "部分チャット原文".to_owned(),
+            reason: UNTRANSLATED_REASON_MISSING_IN_LOCRES.to_owned(),
+        })
+    );
+
+    // H. CultureInvariant chat_event -> not untranslated.
+    assert!(
+        db.chat_event_untranslated_fields("CHAT_INVARIANT")
+            .unwrap()
+            .is_empty()
+    );
+
+    // I. Inline conflict on `("", "CONFLICT_KEY")` -> sorted first (`テスト案A`) wins + build_issue recorded.
+    assert_eq!(
+        text_row("", "CONFLICT_KEY"),
+        Some((
+            Some("テスト案A".to_owned()),
+            None,
+            None,
+            "inline".to_owned()
+        ))
+    );
+    for lang in ["en", "zh-Hans"] {
+        assert_eq!(
+            db.text_untranslated("", "CONFLICT_KEY", lang).unwrap(),
+            Some(UntranslatedTextEntry {
+                ns: String::new(),
+                key: "CONFLICT_KEY".to_owned(),
+                lang: lang.to_owned(),
+                value: "テスト案A".to_owned(),
+                reason: UNTRANSLATED_REASON_MISSING_IN_LOCRES.to_owned(),
+            })
+        );
+    }
+    let conflicts: Vec<_> = db
+        .build_issues()
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.kind == "inline_text_conflict")
+        .collect();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].stage, "text");
+    assert_eq!(conflicts[0].subject, "|CONFLICT_KEY");
+    assert!(
+        conflicts[0].detail.contains("テスト案A") && conflicts[0].detail.contains("テスト案B"),
+        "conflict detail should list both originals in Chinese: {}",
+        conflicts[0].detail
+    );
+
+    // J. Existing `same_as_ja_*` rules stay intact.
+    assert_eq!(
+        db.text_untranslated("ST_MockWorld", "SAME_KANA", "zh-Hans")
+            .unwrap()
+            .map(|e| e.reason),
+        Some(UNTRANSLATED_REASON_KANA.to_owned())
+    );
+    assert_eq!(
+        db.text_untranslated("ST_MockWorld", "SAME_HANZI", "en")
+            .unwrap()
+            .map(|e| e.reason),
+        Some(UNTRANSLATED_REASON_CJK.to_owned())
+    );
+    assert_eq!(
+        db.text_untranslated("ST_MockWorld", "SAME_HANZI", "zh-Hans")
+            .unwrap(),
+        None
+    );
+
+    // K. `resolve_ftext` stays 100% aligned with `TextResolver` on backfilled rows.
+    let resolver = TextResolver::new(&export_dir);
+    for ftext in [
+        FTextValue::StringTable {
+            table_id: "/Game/Datatable/Strings/ST_MockWorld.ST_MockWorld".to_owned(),
+            key: "ST_ONLY_NONEMPTY".to_owned(),
+            source_string: None,
+            localized_string: None,
+        },
+        FTextValue::StringTable {
+            table_id: "/Game/Datatable/Strings/ST_MockWorld.ST_MockWorld".to_owned(),
+            key: "ST_ONLY_EMPTY".to_owned(),
+            source_string: None,
+            localized_string: None,
+        },
+        FTextValue::Inline {
+            namespace: "DT_ShopList".to_owned(),
+            key: "ShopInline_Name".to_owned(),
+            source_string: Some("道具ショップ".to_owned()),
+            localized_string: None,
+        },
+    ] {
+        for lang in ["ja", "en", "zh-Hans"] {
+            for opts in [ResolveOptions::default(), ResolveOptions::with_fallback()] {
+                assert_eq!(
+                    db.resolve_ftext(&ftext, lang, opts).unwrap(),
+                    resolver.resolve_with(&ftext, Some(lang), opts),
+                    "mismatch for {ftext:?} lang={lang} opts={opts:?}"
+                );
+            }
+        }
+    }
+
+    // L. `stage_report` note for `text` includes inline backfill summary and `text_fts` passes integrity check.
+    let text_stage = rep_a
+        .stages
+        .iter()
+        .find(|s| s.stage == "text")
+        .expect("text stage report");
+    assert!(
+        text_stage.note.contains("inline=3")
+            && text_stage.note.contains("内联收尾补入 text=3")
+            && text_stage.note.contains("conflict=1"),
+        "unexpected text stage note: {}",
+        text_stage.note
+    );
+
+    let rw_conn = rusqlite::Connection::open(&db_a).expect("open rw for fts integrity check");
+    rw_conn
+        .execute(
+            "INSERT INTO text_fts(text_fts) VALUES('integrity-check')",
+            [],
+        )
+        .expect("text_fts integrity-check must succeed");
 }

@@ -9,6 +9,7 @@ CREATE TABLE text (
     ja TEXT,
     en TEXT,
     zh TEXT,
+    origin TEXT NOT NULL CHECK (origin IN ('locres', 'string_table', 'inline')),
     UNIQUE (ns, key)
 );
 

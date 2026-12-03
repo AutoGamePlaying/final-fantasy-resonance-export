@@ -4,12 +4,13 @@ use std::path::Path;
 
 use ffr_data::{
     FTextValue, NATIVE_LANGUAGE, ResolveOptions, ResolvedText, TextSource, UNTRANSLATED_REASON,
-    is_safe_language_tag, ue_object_path_to_export_json,
+    UNTRANSLATED_REASON_MISSING_IN_LOCRES, is_safe_language_tag, ue_object_path_to_export_json,
 };
 use rusqlite::types::FromSql;
 use rusqlite::{Connection, OptionalExtension, Params, Statement, params};
 use serde::{Deserialize, Serialize};
 
+use crate::build::text::TEXT_ORIGIN_LOCRES;
 use crate::db::GameDb;
 use crate::error::{DbError, Result};
 use crate::schema::LangCol;
@@ -50,6 +51,12 @@ pub mod sql {
     pub const TEXT_BY_KEY_JA: &str = "SELECT ja FROM text WHERE ns = ?1 AND key = ?2";
     pub const TEXT_BY_KEY_EN: &str = "SELECT en FROM text WHERE ns = ?1 AND key = ?2";
     pub const TEXT_BY_KEY_ZH: &str = "SELECT zh FROM text WHERE ns = ?1 AND key = ?2";
+    pub const TEXT_LOCRES_BY_KEY_JA: &str =
+        "SELECT ja, origin FROM text WHERE ns = ?1 AND key = ?2";
+    pub const TEXT_LOCRES_BY_KEY_EN: &str =
+        "SELECT en, origin FROM text WHERE ns = ?1 AND key = ?2";
+    pub const TEXT_LOCRES_BY_KEY_ZH: &str =
+        "SELECT zh, origin FROM text WHERE ns = ?1 AND key = ?2";
     pub const TEXT_ALL_LANGS: &str = "SELECT en, ja, zh FROM text WHERE ns = ?1 AND key = ?2";
     pub const TEXT_LANGUAGE_COLUMN: &str = "SELECT column_name FROM text_language WHERE lang = ?1";
 
@@ -529,10 +536,17 @@ pub(crate) fn like_pattern(query: &str) -> String {
     escaped
 }
 
-/// Build an FTS5 column-filtered literal phrase query (`<col> : "<escaped>"`).
+/// Build an FTS5 column-filtered literal phrase query (`<col> : "<escaped>"`) for `text_fts`.
 pub(crate) fn fts_column_phrase(col: LangCol, query: &str) -> String {
     let escaped = query.replace('"', "\"\"");
     format!("{} : \"{escaped}\"", col.column())
+}
+
+/// Build an FTS5 column-filtered literal phrase query (`name_<lang> : "<escaped>"`) for
+/// object-table external-content FTS5 indexes (`unit_fts`, `skill_fts`, `map_fts`, `item_fts`).
+pub(crate) fn fts_name_column_phrase(col: LangCol, query: &str) -> String {
+    let escaped = query.replace('"', "\"\"");
+    format!("{} : \"{escaped}\"", col.name_column())
 }
 
 /// Build an FTS5 all-column literal phrase query (`"<escaped>"`).
@@ -585,18 +599,44 @@ fn lookup_text_col(conn: &Connection, ns: &str, key: &str, col: LangCol) -> Resu
     Ok(value.flatten())
 }
 
+fn lookup_locres_text_col(
+    conn: &Connection,
+    ns: &str,
+    key: &str,
+    col: LangCol,
+) -> Result<Option<String>> {
+    let query_sql = match col {
+        LangCol::Ja => sql::TEXT_LOCRES_BY_KEY_JA,
+        LangCol::En => sql::TEXT_LOCRES_BY_KEY_EN,
+        LangCol::Zh => sql::TEXT_LOCRES_BY_KEY_ZH,
+    };
+    let mut stmt = conn
+        .prepare_cached(query_sql)
+        .map_err(|err| DbError::sqlite("准备查询 locres text", err))?;
+    let row: Option<(Option<String>, String)> = stmt
+        .query_row(params![ns, key], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(|err| {
+            DbError::sqlite(
+                format!("查询 locres 文本 {ns}/{key}（{}）", col.lang()),
+                err,
+            )
+        })?;
+    Ok(row.and_then(|(value, origin)| (origin == TEXT_ORIGIN_LOCRES).then_some(value).flatten()))
+}
+
 fn lookup_text_untranslated(
     conn: &Connection,
     ns: &str,
     key: &str,
     lang: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, String)>> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT value FROM text_untranslated WHERE ns = ?1 AND key = ?2 AND lang = ?3",
+            "SELECT value, reason FROM text_untranslated WHERE ns = ?1 AND key = ?2 AND lang = ?3",
         )
         .map_err(|err| DbError::sqlite("准备查询 text_untranslated", err))?;
-    stmt.query_row(params![ns, key, lang], |row| row.get(0))
+    stmt.query_row(params![ns, key, lang], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()
         .map_err(|err| DbError::sqlite(format!("查询未翻译文本 {ns}/{key}（{lang}）"), err))
 }
@@ -660,10 +700,12 @@ fn resolve_string_table(
         return Ok(missing(language, reason.clone()));
     }
     if let CatalogState::Loaded(col) = catalog {
-        if let Some(value) = lookup_text_col(conn, &namespace, key, col)? {
+        if let Some(value) = lookup_locres_text_col(conn, &namespace, key, col)? {
             return Ok(localized(value, language, TextSource::Localization));
         }
-        if let Some(value) = lookup_text_untranslated(conn, &namespace, key, language)? {
+        if let Some((value, reason)) = lookup_text_untranslated(conn, &namespace, key, language)?
+            && reason != UNTRANSLATED_REASON_MISSING_IN_LOCRES
+        {
             return Ok(resolve_untranslated(value, language, fallback_to_native));
         }
     }
@@ -719,10 +761,12 @@ fn resolve_inline(
         return Ok(missing(language, reason.clone()));
     }
     if let CatalogState::Loaded(col) = catalog {
-        if let Some(value) = lookup_text_col(conn, namespace, key, col)? {
+        if let Some(value) = lookup_locres_text_col(conn, namespace, key, col)? {
             return Ok(localized(value, language, TextSource::Localization));
         }
-        if let Some(value) = lookup_text_untranslated(conn, namespace, key, language)? {
+        if let Some((value, reason)) = lookup_text_untranslated(conn, namespace, key, language)?
+            && reason != UNTRANSLATED_REASON_MISSING_IN_LOCRES
+        {
             return Ok(resolve_untranslated(value, language, fallback_to_native));
         }
     }

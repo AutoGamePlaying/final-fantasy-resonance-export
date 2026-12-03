@@ -6,9 +6,10 @@ use std::sync::Arc;
 use ffr_data::{
     FTextValue, GB2312_HANZI, LocalizationCatalog, MODEL_LANGUAGE, NATIVE_LANGUAGE, ResolveOptions,
     TextResolver, TextResolverOptions, TextSource, UNTRANSLATED_REASON, UNTRANSLATED_REASON_CJK,
-    UNTRANSLATED_REASON_KANA, UNTRANSLATED_REASON_NON_SIMPLIFIED_HANZI, is_cjk_ideograph,
-    is_gb2312_hanzi, is_japanese_kana, is_untranslated_entry, parse_ftext, resolve_ftext,
-    resolve_model_text, untranslated_reason_code,
+    UNTRANSLATED_REASON_KANA, UNTRANSLATED_REASON_MISSING_IN_LOCRES,
+    UNTRANSLATED_REASON_NON_SIMPLIFIED_HANZI, is_cjk_ideograph, is_gb2312_hanzi, is_japanese_kana,
+    is_untranslated_entry, parse_ftext, resolve_ftext, resolve_model_text,
+    untranslated_reason_code,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -698,6 +699,224 @@ fn text_resolver_treats_untranslated_entries_as_missing_and_falls_back_to_ja() {
             "InlineNs".to_owned(),
             "UntranslatedInline".to_owned(),
             "仮の未翻訳メッセージ".to_owned(),
+            UNTRANSLATED_REASON_KANA,
+        ))
+    );
+}
+
+#[test]
+fn untranslated_entry_reports_missing_in_locres_and_respects_empty_and_partial_cases() {
+    let temp = tempdir().expect("tempdir");
+    let st_dir = temp.path().join("FFRS/Content/Datatable/Strings/Demo");
+    let loc_dir = temp.path().join("Localization");
+    fs::create_dir_all(&st_dir).expect("create string table dir");
+    fs::create_dir_all(&loc_dir).expect("create localization dir");
+
+    fs::write(
+        st_dir.join("ST_Demo.json"),
+        serde_json::to_string_pretty(&json!([
+            {
+                "Type": "StringTable",
+                "Name": "ST_Demo",
+                "Package": "/Game/Datatable/Strings/Demo/ST_Demo",
+                "StringTable": {
+                    "TableNamespace": "ST_Demo",
+                    "KeysToEntries": {
+                        "MissingBoth": "文字列テーブル原文",
+                        "MissingZhOnly": "片言語原文",
+                        "EmptySource": "",
+                        "SameKana": "ポーション"
+                    }
+                }
+            }
+        ]))
+        .expect("serialize ST_Demo"),
+    )
+    .expect("write ST_Demo.json");
+
+    fs::write(
+        loc_dir.join("ja.json"),
+        serde_json::to_string_pretty(&json!({
+            "ST_Demo": {
+                "SameKana": "ポーション"
+            }
+        }))
+        .expect("serialize ja"),
+    )
+    .expect("write ja.json");
+    fs::write(
+        loc_dir.join("en.json"),
+        serde_json::to_string_pretty(&json!({
+            "ST_Demo": {
+                "MissingZhOnly": "English Only",
+                "SameKana": "ポーション"
+            },
+            "InlineDemo": {
+                "PartialEn": "Partial English"
+            }
+        }))
+        .expect("serialize en"),
+    )
+    .expect("write en.json");
+    fs::write(
+        loc_dir.join("zh-Hans.json"),
+        serde_json::to_string_pretty(&json!({
+            "ST_Demo": {
+                "SameKana": "ポーション"
+            }
+        }))
+        .expect("serialize zh-Hans"),
+    )
+    .expect("write zh-Hans.json");
+
+    let resolver = TextResolver::new(temp.path());
+    let table_id = "/Game/Datatable/Strings/Demo/ST_Demo.ST_Demo";
+
+    // 1. StringTable entry absent from both `en` and `zh-Hans` locres -> `missing_in_locres`.
+    let st_missing = FTextValue::StringTable {
+        table_id: table_id.to_owned(),
+        key: "MissingBoth".to_owned(),
+        source_string: None,
+        localized_string: None,
+    };
+    for lang in ["en", "zh-Hans"] {
+        assert_eq!(
+            resolver.untranslated_entry(&st_missing, lang),
+            Some((
+                "ST_Demo".to_owned(),
+                "MissingBoth".to_owned(),
+                "文字列テーブル原文".to_owned(),
+                UNTRANSLATED_REASON_MISSING_IN_LOCRES,
+            ))
+        );
+    }
+    assert_eq!(resolver.untranslated_entry(&st_missing, "ja"), None);
+    assert_eq!(resolver.untranslated_entry(&st_missing, "ko"), None);
+
+    // 2. StringTable entry missing only in `zh-Hans`.
+    let st_partial = FTextValue::StringTable {
+        table_id: table_id.to_owned(),
+        key: "MissingZhOnly".to_owned(),
+        source_string: None,
+        localized_string: None,
+    };
+    assert_eq!(resolver.untranslated_entry(&st_partial, "en"), None);
+    assert_eq!(
+        resolver.untranslated_entry(&st_partial, "zh-Hans"),
+        Some((
+            "ST_Demo".to_owned(),
+            "MissingZhOnly".to_owned(),
+            "片言語原文".to_owned(),
+            UNTRANSLATED_REASON_MISSING_IN_LOCRES,
+        ))
+    );
+
+    // 3. StringTable with empty source, missing key, or missing table file -> None.
+    let st_empty = FTextValue::StringTable {
+        table_id: table_id.to_owned(),
+        key: "EmptySource".to_owned(),
+        source_string: None,
+        localized_string: None,
+    };
+    assert_eq!(resolver.untranslated_entry(&st_empty, "en"), None);
+    assert_eq!(resolver.untranslated_entry(&st_empty, "zh-Hans"), None);
+
+    let st_unknown_key = FTextValue::StringTable {
+        table_id: table_id.to_owned(),
+        key: "NoSuchKey".to_owned(),
+        source_string: Some("ignored".to_owned()),
+        localized_string: None,
+    };
+    assert_eq!(
+        resolver.untranslated_entry(&st_unknown_key, "zh-Hans"),
+        None
+    );
+
+    let st_missing_table = FTextValue::StringTable {
+        table_id: "/Game/Datatable/Strings/Demo/ST_Missing.ST_Missing".to_owned(),
+        key: "Any".to_owned(),
+        source_string: Some("ignored".to_owned()),
+        localized_string: None,
+    };
+    assert_eq!(
+        resolver.untranslated_entry(&st_missing_table, "zh-Hans"),
+        None
+    );
+
+    // 4. Inline entry absent from all locres -> `missing_in_locres`.
+    let inline_missing = FTextValue::Inline {
+        namespace: "DT_ShopList".to_owned(),
+        key: "Shop_01".to_owned(),
+        source_string: Some("道具ショップ".to_owned()),
+        localized_string: None,
+    };
+    for lang in ["en", "zh-Hans"] {
+        assert_eq!(
+            resolver.untranslated_entry(&inline_missing, lang),
+            Some((
+                "DT_ShopList".to_owned(),
+                "Shop_01".to_owned(),
+                "道具ショップ".to_owned(),
+                UNTRANSLATED_REASON_MISSING_IN_LOCRES,
+            ))
+        );
+    }
+    assert_eq!(resolver.untranslated_entry(&inline_missing, "ja"), None);
+
+    // 5. Inline entry missing only in `zh-Hans`.
+    let inline_partial = FTextValue::Inline {
+        namespace: "InlineDemo".to_owned(),
+        key: "PartialEn".to_owned(),
+        source_string: Some("一部未翻訳".to_owned()),
+        localized_string: None,
+    };
+    assert_eq!(resolver.untranslated_entry(&inline_partial, "en"), None);
+    assert_eq!(
+        resolver.untranslated_entry(&inline_partial, "zh-Hans"),
+        Some((
+            "InlineDemo".to_owned(),
+            "PartialEn".to_owned(),
+            "一部未翻訳".to_owned(),
+            UNTRANSLATED_REASON_MISSING_IN_LOCRES,
+        ))
+    );
+
+    // 6. Inline with empty or None source, and CultureInvariant -> None.
+    for val in [
+        FTextValue::Inline {
+            namespace: String::new(),
+            key: "EmptyInline".to_owned(),
+            source_string: Some(String::new()),
+            localized_string: None,
+        },
+        FTextValue::Inline {
+            namespace: String::new(),
+            key: "NullInline".to_owned(),
+            source_string: None,
+            localized_string: None,
+        },
+        FTextValue::CultureInvariant {
+            value: Some("LV 99".to_owned()),
+        },
+        FTextValue::CultureInvariant { value: None },
+    ] {
+        assert_eq!(resolver.untranslated_entry(&val, "en"), None);
+        assert_eq!(resolver.untranslated_entry(&val, "zh-Hans"), None);
+    }
+
+    // 7. Existing `same_as_ja_*` detection stays unaffected.
+    let st_kana = FTextValue::StringTable {
+        table_id: table_id.to_owned(),
+        key: "SameKana".to_owned(),
+        source_string: None,
+        localized_string: None,
+    };
+    assert_eq!(
+        resolver.untranslated_entry(&st_kana, "zh-Hans"),
+        Some((
+            "ST_Demo".to_owned(),
+            "SameKana".to_owned(),
+            "ポーション".to_owned(),
             UNTRANSLATED_REASON_KANA,
         ))
     );

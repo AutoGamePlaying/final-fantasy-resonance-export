@@ -39,6 +39,9 @@ pub const UNTRANSLATED_REASON_CJK: &str = "same_as_ja_with_cjk";
 /// Machine-readable reason code stored in `text_untranslated.reason` when a Simplified Chinese
 /// entry matches `ja`, contains no kana, and includes at least one CJK ideograph outside GB2312.
 pub const UNTRANSLATED_REASON_NON_SIMPLIFIED_HANZI: &str = "same_as_ja_with_non_simplified_hanzi";
+/// Machine-readable reason code stored in `text_untranslated.reason` when a non-native
+/// localization catalog lacks `(ns, key)` while a non-empty source string exists.
+pub const UNTRANSLATED_REASON_MISSING_IN_LOCRES: &str = "missing_in_locres";
 
 /// Returns `true` when `ch` is a Japanese Hiragana or Katakana character (excluding punctuation
 /// marks such as middle dot `・`/`･` and double hyphen `゠`).
@@ -421,7 +424,8 @@ impl TextResolver {
     }
 
     /// Inspect `value` in `language` and, when it maps to an untranslated Japanese entry in the
-    /// localization catalog, return `(namespace, key, raw_value, reason_code)`.
+    /// localization catalog or is absent from `language`'s locres while having a non-empty source
+    /// string, return `(namespace, key, raw_value, reason_code)`.
     pub fn untranslated_entry(
         &self,
         value: &FTextValue,
@@ -430,22 +434,36 @@ impl TextResolver {
         if language == self.native_language {
             return None;
         }
-        let (namespace, key) = match value {
+        let (namespace, key, source_text) = match value {
             FTextValue::CultureInvariant { .. } => return None,
             FTextValue::StringTable { table_id, key, .. } => {
                 let CachedStringTable::Loaded(table) = self.load_table_cached(table_id) else {
                     return None;
                 };
-                (table.table_namespace.clone(), key.clone())
+                let source = table.get(key).map(str::to_owned);
+                (table.table_namespace.clone(), key.clone(), source)
             }
-            FTextValue::Inline { namespace, key, .. } => (namespace.clone(), key.clone()),
+            FTextValue::Inline {
+                namespace,
+                key,
+                source_string,
+                ..
+            } => (namespace.clone(), key.clone(), source_string.clone()),
         };
         let CachedLocalization::Loaded(catalog) = self.load_catalog_cached(language) else {
             return None;
         };
-        let translated = catalog.get(&namespace, &key)?;
-        let reason = self.untranslated_reason(&namespace, &key, language, translated)?;
-        Some((namespace, key, translated.to_owned(), reason))
+        if let Some(translated) = catalog.get(&namespace, &key) {
+            let reason = self.untranslated_reason(&namespace, &key, language, translated)?;
+            return Some((namespace, key, translated.to_owned(), reason));
+        }
+        let source = source_text.filter(|s| !s.is_empty())?;
+        Some((
+            namespace,
+            key,
+            source,
+            UNTRANSLATED_REASON_MISSING_IN_LOCRES,
+        ))
     }
 
     pub(crate) fn load_string_table_strict(&self, json_path: &Path) -> Result<Arc<StringTable>> {
